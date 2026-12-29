@@ -1,0 +1,401 @@
+//! Windows audio and Spotify. Only data and commands cross the worker boundary.
+use std::sync::OnceLock;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+use windows::Win32::Media::Audio::{
+    PlaySoundA, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_NOSTOP, SND_SYSTEM,
+};
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+use windows::core::{HSTRING, PCSTR};
+use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+use windows_sys::core::w;
+
+mod audio;
+mod policy;
+mod spotify;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    /// Default recording endpoint only. None means unavailable.
+    pub mic_muted: Option<bool>,
+    pub outputs: Vec<Output>,
+    pub master: Option<u8>,
+    pub apps: Vec<AppVolume>,
+    pub track: Option<Track>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    pub id: String,
+    pub name: String,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppVolume {
+    pub id: String,
+    pub name: String,
+    pub level: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Track {
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    MixerVisible(bool),
+    SetMaster(u8),
+    SetApp(String, u8),
+    SelectOutput(String),
+    ToggleMic,
+    PlayPause,
+    Next,
+    OpenSpotify,
+    OpenSoundSettings,
+    Chime,
+}
+
+/// The first snapshot includes mixer details. Subsequent scans of individual
+/// sessions run while the mixer is visible, or when the default output changes.
+/// Drop all command senders to stop the worker.
+pub fn spawn() -> (Sender<Command>, Receiver<Snapshot>) {
+    let (commands, requests) = mpsc::channel();
+    let (updates, snapshots) = mpsc::channel();
+    let worker = updates.clone();
+    if std::thread::Builder::new()
+        .name("Perch audio".into())
+        .spawn(move || {
+            if let Some(_apartment) = Apartment::init() {
+                run(requests, worker);
+            } else {
+                unavailable(worker);
+            }
+        })
+        .is_err()
+    {
+        unavailable(updates);
+    }
+    (commands, snapshots)
+}
+
+// Apartment teardown must happen on the initializing thread.
+struct Apartment(std::marker::PhantomData<*const ()>);
+
+impl Apartment {
+    fn init() -> Option<Self> {
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok()?;
+        Some(Self(std::marker::PhantomData))
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // Paired with successful RoInitialize on the same thread, after run
+        // releases all of the worker's COM and WinRT references.
+        unsafe { RoUninitialize() };
+    }
+}
+
+fn unavailable(updates: Sender<Snapshot>) {
+    let _ = updates.send(Snapshot {
+        error: Some("Windows audio is unavailable.".into()),
+        ..Snapshot::default()
+    });
+}
+
+fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
+    let mut audio = audio::Audio::default();
+    let mut spotify = spotify::Spotify::default();
+    let mut snapshot = Snapshot::default();
+    let mut sent = None;
+    let mut visible = false;
+    let mut queued = None;
+    let mut next_audio = Instant::now();
+    let mut next_mixer = Some(next_audio);
+    let mut next_media = next_audio;
+    let mut clear_error = next_audio;
+    loop {
+        let now = Instant::now();
+        if now >= clear_error {
+            snapshot.error = None;
+        }
+        if now >= next_audio {
+            let details = next_mixer.is_some_and(|due| now >= due);
+            audio.refresh(&mut snapshot, details);
+            if details {
+                next_mixer = visible.then_some(now + Duration::from_millis(850));
+            }
+            next_audio = Instant::now() + Duration::from_millis(500);
+        }
+        if now >= next_media {
+            snapshot.track = spotify.read();
+            next_media = Instant::now() + Duration::from_millis(1000);
+        }
+        if sent.as_ref() != Some(&snapshot) {
+            if updates.send(snapshot.clone()).is_err() {
+                break;
+            }
+            sent = Some(snapshot.clone());
+        }
+        let first = if let Some(command) = queued.take() {
+            command
+        } else {
+            let wait = next_audio
+                .min(next_media)
+                .saturating_duration_since(Instant::now());
+            match requests.recv_timeout(wait) {
+                Ok(command) => command,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        };
+        let command = next_command(first, &requests, &mut queued);
+        let now = Instant::now();
+        let result = match command {
+            Command::MixerVisible(show) => {
+                visible = show;
+                next_mixer = show.then_some(now);
+                if show {
+                    next_audio = now;
+                }
+                continue;
+            }
+            Command::SetMaster(level) => {
+                next_audio = now;
+                audio
+                    .set_master(level)
+                    .ok_or("Couldn’t confirm the output volume.")
+            }
+            Command::SetApp(id, level) => {
+                next_audio = now;
+                next_mixer = Some(now);
+                audio
+                    .set_app(&id, level)
+                    .ok_or("Couldn’t confirm the app volume.")
+            }
+            Command::SelectOutput(id) => {
+                next_audio = now;
+                next_mixer = Some(now);
+                audio
+                    .select(&id)
+                    .ok_or("Couldn’t confirm the output. Choose it in Sound settings.")
+            }
+            Command::ToggleMic => {
+                next_audio = now;
+                audio
+                    .toggle_mic(snapshot.mic_muted)
+                    .ok_or("Check the default microphone and try again.")
+            }
+            Command::PlayPause | Command::Next => {
+                let result = spotify.control(command == Command::Next);
+                // The transport can acknowledge an action before the title changes.
+                snapshot.track = spotify.read();
+                next_media = Instant::now() + Duration::from_millis(250);
+                result.ok_or("Spotify couldn’t confirm that action.")
+            }
+            Command::OpenSpotify => open("spotify:").ok_or("Couldn’t open Spotify."),
+            Command::OpenSoundSettings => {
+                open("ms-settings:sound").ok_or("Couldn’t open Sound settings.")
+            }
+            Command::Chime => {
+                chime();
+                continue;
+            }
+        };
+        snapshot.error = result.err().map(String::from);
+        clear_error = Instant::now() + Duration::from_secs(5);
+    }
+}
+
+fn open(uri: &'static str) -> Option<()> {
+    // Only constant Windows URIs reach this helper. No CLI process or command line.
+    let uri = HSTRING::from(uri);
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            w!("open"),
+            uri.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    ((result as isize) > 32).then_some(())
+}
+
+fn chime() {
+    static WAVE: OnceLock<Vec<u8>> = OnceLock::new();
+    let data = WAVE.get_or_init(cue_wave);
+    let flags = SND_MEMORY | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP | SND_SYSTEM;
+    // The immutable static outlives asynchronous playback. SND_MEMORY takes
+    // RIFF bytes in place of a filename.
+    let _ = unsafe { PlaySoundA(PCSTR(data.as_ptr()), None, flags) };
+}
+
+// Skip intermediate drag positions only until another control is touched.
+fn next_command(
+    mut first: Command,
+    requests: &Receiver<Command>,
+    queued: &mut Option<Command>,
+) -> Command {
+    if matches!(first, Command::SetMaster(_) | Command::SetApp(..)) {
+        while let Ok(next) = requests.try_recv() {
+            match (&first, &next) {
+                (Command::SetMaster(_), Command::SetMaster(_)) => first = next,
+                (Command::SetApp(a, _), Command::SetApp(b, _)) if a == b => first = next,
+                _ => {
+                    *queued = Some(next);
+                    break;
+                }
+            }
+        }
+    }
+    first
+}
+
+// One damped tap, generated locally. Mono 16-bit PCM with a 5 ms soft attack.
+fn cue_wave() -> Vec<u8> {
+    const RATE: u32 = 24_000;
+    const SAMPLES: u32 = RATE * 16 / 100;
+    const BYTES: u32 = SAMPLES * 2;
+    let mut wav = Vec::with_capacity(44 + BYTES as usize);
+    wav.extend(b"RIFF");
+    wav.extend((36 + BYTES).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend([1, 0, 1, 0]);
+    wav.extend(RATE.to_le_bytes());
+    wav.extend((2 * RATE).to_le_bytes());
+    wav.extend([2, 0, 16, 0]);
+    wav.extend(b"data");
+    wav.extend(BYTES.to_le_bytes());
+    for i in 0..SAMPLES {
+        let t = i as f32 / RATE as f32;
+        let attack = (t / 0.005).min(1.);
+        let decay = (1. - i as f32 / (SAMPLES - 1) as f32).powi(3);
+        let sample = 3000. * attack * decay * (std::f32::consts::TAU * 730. * t).sin();
+        wav.extend((sample as i16).to_le_bytes());
+    }
+    wav
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn drag_coalescing_preserves_order_across_devices_and_actions() {
+        let (tx, rx) = mpsc::channel();
+        for cmd in [
+            Command::SetMaster(22),
+            Command::SetMaster(33),
+            Command::ToggleMic,
+            Command::SetMaster(44),
+            Command::SetApp("one".into(), 0),
+            Command::SetApp("one".into(), 7),
+            Command::SetApp("two".into(), 3),
+        ] {
+            tx.send(cmd).unwrap();
+        }
+        drop(tx);
+        let mut queued = None;
+        let mut result = Vec::new();
+        while let Some(cmd) = queued.take().or_else(|| rx.try_recv().ok()) {
+            result.push(next_command(cmd, &rx, &mut queued));
+        }
+        assert_eq!(
+            result,
+            [
+                Command::SetMaster(33),
+                Command::ToggleMic,
+                Command::SetMaster(44),
+                Command::SetApp("one".into(), 7),
+                Command::SetApp("two".into(), 3)
+            ]
+        );
+    }
+
+    #[test]
+    fn soft_cue_is_short_mono_pcm_and_starts_and_ends_in_silence() {
+        let bytes = cue_wave();
+        assert!(bytes.starts_with(b"RIFF"));
+        assert_eq!(&bytes[8..16], b"WAVEfmt ");
+        assert_eq!(&bytes[20..24], &[1, 0, 1, 0]);
+        let read_u32 = |p| u32::from_le_bytes(bytes[p..p + 4].try_into().unwrap());
+        assert_eq!(read_u32(4) as usize + 8, bytes.len());
+        assert_eq!(read_u32(40) as usize + 44, bytes.len());
+        let ms = 1000 * read_u32(40) / read_u32(28);
+        assert!((50..=250).contains(&ms));
+        let samples: Vec<_> = bytes[44..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|s| i16::from_le_bytes(*s).unsigned_abs())
+            .collect();
+        assert_eq!(samples.first(), Some(&0));
+        assert_eq!(samples.last(), Some(&0));
+        assert!((100..4096).contains(samples.iter().max().unwrap()));
+    }
+
+    #[test]
+    #[ignore = "read-only live Core Audio and Windows media discovery"]
+    fn live_discovery_reports_only_counts() {
+        let (commands, snapshots) = spawn();
+        commands.send(Command::MixerVisible(true)).unwrap();
+        let s = snapshots
+            .recv_timeout(Duration::from_secs(8))
+            .expect("initial audio snapshot");
+        assert!(s.error.is_none());
+        let selected = s.outputs.iter().filter(|output| output.selected).count();
+        eprintln!(
+            "outputs={} selected={} master={} input={} apps={} spotify={}",
+            s.outputs.len(),
+            selected,
+            usize::from(s.master.is_some()),
+            usize::from(s.mic_muted.is_some()),
+            s.apps.len(),
+            usize::from(s.track.is_some())
+        );
+        assert!(selected <= 1);
+        assert!(s.master.is_none_or(|volume| volume <= 100));
+        assert!(
+            s.outputs
+                .iter()
+                .all(|d| !d.id.is_empty() && !d.name.is_empty())
+        );
+        assert!(
+            s.apps
+                .iter()
+                .all(|a| a.level <= 100 && !a.id.is_empty() && !a.name.is_empty())
+        );
+        assert!(s.track.as_ref().is_none_or(|t| !t.title.trim().is_empty()));
+        let mut last = s;
+        let mut changes = 0;
+        for visible in [true, false] {
+            if !visible {
+                commands.send(Command::MixerVisible(false)).unwrap();
+            }
+            let until = Instant::now() + Duration::from_millis(1250);
+            while let Ok(current) =
+                snapshots.recv_timeout(until.saturating_duration_since(Instant::now()))
+            {
+                assert!(current != last, "worker sent a duplicate snapshot");
+                changes += 1;
+                last = current;
+            }
+        }
+        eprintln!("snapshot_changes={changes}");
+        drop(commands);
+        while snapshots.recv_timeout(Duration::from_secs(5)).is_ok() {}
+        assert!(matches!(
+            snapshots.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+}

@@ -1,0 +1,410 @@
+//! Core Audio is used only on the worker's MTA thread. No capture stream is opened.
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::Path;
+use std::ptr;
+
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Foundation::S_OK;
+use windows::Win32::Media::Audio::{
+    AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
+    Endpoints::IAudioEndpointVolume, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
+    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eCapture, eConsole, eRender,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, STGM_READ,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::core::{Interface, Owned, PWSTR};
+
+use super::{AppVolume, Output, Snapshot, policy};
+
+#[derive(Default)]
+pub(super) struct Audio {
+    devices: Option<IMMDeviceEnumerator>,
+    input: Option<Endpoint>,
+    output: Option<Endpoint>,
+}
+
+struct Endpoint {
+    id: String,
+    device: IMMDevice,
+    volume: Option<IAudioEndpointVolume>,
+}
+
+impl Endpoint {
+    // Follow default changes even when the mixer is closed. Keep the existing
+    // volume interface while the same device remains healthy.
+    fn update(slot: &mut Option<Self>, devices: &IMMDeviceEnumerator, flow: EDataFlow) -> bool {
+        let Some((device, id)) = default_device(devices, flow, eConsole) else {
+            return slot.take().is_some();
+        };
+        if let Some(endpoint) = slot.as_ref()
+            && endpoint.id == id
+            && endpoint.volume.is_some()
+        {
+            return false;
+        }
+        let changed = slot.as_ref().is_none_or(|endpoint| endpoint.id != id);
+        let volume = unsafe { device.Activate(CLSCTX_ALL, None) }.ok();
+        *slot = Some(Self { id, device, volume });
+        changed
+    }
+
+    fn read<T>(&mut self, get: impl FnOnce(&IAudioEndpointVolume) -> Option<T>) -> Option<T> {
+        let value = get(self.volume.as_ref()?);
+        if value.is_none() {
+            // The audio service or a driver may have restarted without an ID change.
+            self.volume = None;
+        }
+        value
+    }
+
+    fn sessions(&self) -> Option<Vec<(AppVolume, ISimpleAudioVolume)>> {
+        // Release the enumeration and all session references between scans.
+        let manager: IAudioSessionManager2 =
+            unsafe { self.device.Activate(CLSCTX_ALL, None) }.ok()?;
+        let sessions = unsafe { manager.GetSessionEnumerator() }.ok()?;
+        let count = unsafe { sessions.GetCount() }.ok()?;
+        Some(
+            (0..count)
+                .filter_map(|index| {
+                    let base = unsafe { sessions.GetSession(index) }.ok()?;
+                    if unsafe { base.GetState() }.ok()? == AudioSessionStateExpired {
+                        return None;
+                    }
+                    let session: IAudioSessionControl2 = base.cast().ok()?;
+                    let volume: ISimpleAudioVolume = base.cast().ok()?;
+                    let level = percentage(unsafe { volume.GetMasterVolume() }.ok()?)?;
+                    let (identity, name) = session_name(&session)?;
+                    let id = app_key(&self.id, &identity);
+                    Some((AppVolume { id, name, level }, volume))
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Audio {
+    pub(super) fn refresh(&mut self, snapshot: &mut Snapshot, details: bool) {
+        if self.devices.is_none() {
+            self.devices =
+                unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER) }.ok();
+        }
+        let Some(devices) = self.devices.as_ref() else {
+            snapshot.mic_muted = None;
+            snapshot.master = None;
+            snapshot.outputs.clear();
+            snapshot.apps.clear();
+            return;
+        };
+        Endpoint::update(&mut self.input, devices, eCapture);
+        let changed = Endpoint::update(&mut self.output, devices, eRender);
+        snapshot.mic_muted = self.input.as_mut().and_then(|input| {
+            input.read(|v| unsafe { v.GetMute() }.ok().map(|value| value.as_bool()))
+        });
+        snapshot.master = self.output.as_mut().and_then(|output| {
+            output.read(|v| percentage(unsafe { v.GetMasterVolumeLevelScalar() }.ok()?))
+        });
+        if details || changed {
+            let selected = self.output.as_ref().map(|device| device.id.as_str());
+            snapshot.outputs = render_devices(devices, selected).unwrap_or_default();
+            snapshot.apps = self
+                .output
+                .as_ref()
+                .and_then(Endpoint::sessions)
+                .map(|apps| grouped(apps.into_iter().map(|(row, _)| row)))
+                .unwrap_or_default();
+        }
+        if self.input.is_none() && self.output.is_none() {
+            self.devices = None;
+        }
+    }
+
+    fn current_output(&self) -> Option<&Endpoint> {
+        let output = self.output.as_ref()?;
+        let (_, current) = default_device(self.devices.as_ref()?, eRender, eConsole)?;
+        (output.id == current).then_some(output)
+    }
+
+    pub(super) fn set_master(&self, level: u8) -> Option<()> {
+        let output = self.current_output()?;
+        let volume = output.volume.as_ref()?;
+        let level = level.min(100);
+        unsafe { volume.SetMasterVolumeLevelScalar(f32::from(level) / 100., ptr::null()) }.ok()?;
+        let actual = percentage(unsafe { volume.GetMasterVolumeLevelScalar() }.ok()?)?;
+        // Hardware volume steps can quantize the requested scalar.
+        (actual.abs_diff(level) <= 1).then_some(())
+    }
+
+    pub(super) fn set_app(&self, id: &str, level: u8) -> Option<()> {
+        let sessions = self.current_output()?.sessions()?;
+        write_group(
+            sessions.into_iter().map(|(row, v)| (row.id, v)),
+            id,
+            level,
+            |volume, scalar| {
+                unsafe { volume.SetMasterVolume(scalar, ptr::null()) }.ok()?;
+                unsafe { volume.GetMasterVolume() }.ok()
+            },
+        )
+        .then_some(())
+    }
+
+    pub(super) fn toggle_mic(&self, last_mute: Option<bool>) -> Option<()> {
+        let input = self.input.as_ref()?;
+        let devices = self.devices.as_ref()?;
+        let (_, id) = default_device(devices, eCapture, eConsole)?;
+        let volume = input.volume.as_ref()?;
+        let actual = unsafe { volume.GetMute() }.ok()?.as_bool();
+        let target = toggle_target(last_mute.map(|m| (input.id.as_str(), m)), (&id, actual))?;
+        unsafe { volume.SetMute(target, ptr::null()) }.ok()?;
+        let verified = unsafe { volume.GetMute() }.ok()?.as_bool();
+        let (_, current) = default_device(devices, eCapture, eConsole)?;
+        (verified == target && current == id).then_some(())
+    }
+
+    pub(super) fn select(&self, id: &str) -> Option<()> {
+        let devices = self.devices.as_ref()?;
+        if !can_select(&render_devices(devices, None)?, id) {
+            return None;
+        }
+        policy::select(id, |role| {
+            default_device(devices, eRender, role).is_some_and(|(_, current)| current == id)
+        })
+    }
+}
+
+fn default_device(
+    devices: &IMMDeviceEnumerator,
+    flow: EDataFlow,
+    role: ERole,
+) -> Option<(IMMDevice, String)> {
+    let device = unsafe { devices.GetDefaultAudioEndpoint(flow, role) }.ok()?;
+    let id = unsafe { take_string(device.GetId().ok()?) }?;
+    Some((device, id))
+}
+
+fn render_devices(devices: &IMMDeviceEnumerator, selected: Option<&str>) -> Option<Vec<Output>> {
+    let active = unsafe { devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) }.ok()?;
+    let count = unsafe { active.GetCount() }.ok()?;
+    let mut rows: Vec<_> = (0..count)
+        .filter_map(|i| {
+            let device = unsafe { active.Item(i) }.ok()?;
+            let id = unsafe { take_string(device.GetId().ok()?) }?;
+            let selected = selected == Some(id.as_str());
+            let name = friendly_name(&device).unwrap_or_else(|| format!("Output {}", i + 1));
+            Some(Output { id, name, selected })
+        })
+        .collect();
+    rows.sort_by_cached_key(|device| (device.name.to_lowercase(), device.id.clone()));
+    Some(rows)
+}
+
+fn friendly_name(device: &IMMDevice) -> Option<String> {
+    let store = unsafe { device.OpenPropertyStore(STGM_READ) }.ok()?;
+    let value = unsafe { store.GetValue(&PKEY_Device_FriendlyName) }.ok()?;
+    // windows-rs implements Display and Drop for PROPVARIANT.
+    let name = value.to_string();
+    (!name.trim().is_empty()).then_some(name)
+}
+
+/// The argument must be a null-terminated string owned by the caller and
+/// allocated with the COM task allocator, as returned by Core Audio.
+unsafe fn take_string(value: PWSTR) -> Option<String> {
+    if value.is_null() {
+        return None;
+    }
+    let text = unsafe { value.to_string() };
+    unsafe { CoTaskMemFree(Some(value.as_ptr().cast())) };
+    text.ok().filter(|text| !text.trim().is_empty())
+}
+
+fn session_name(session: &IAudioSessionControl2) -> Option<(String, String)> {
+    if unsafe { session.IsSystemSoundsSession() } == S_OK {
+        return Some(("system".into(), "System sounds".into()));
+    }
+    let pid = unsafe { session.GetProcessId() }.ok()?;
+    if let Some(path) = process_path(pid) {
+        let mut name = Path::new(&path).file_stem()?.to_string_lossy().into_owned();
+        if let Some(first) = name.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        return Some((path, name));
+    }
+    // Elevated or sandboxed apps may deny even limited process queries.
+    // Keep their sessions separate instead of merging arbitrary display names.
+    let identity = unsafe { take_string(session.GetSessionIdentifier().ok()?) }?;
+    let name = unsafe { session.GetDisplayName().ok().and_then(|s| take_string(s)) }
+        .filter(|name| !name.starts_with('@'))
+        .unwrap_or_else(|| format!("App {pid}"));
+    Some((identity, name))
+}
+
+fn process_path(pid: u32) -> Option<String> {
+    let mut path = [0; 1024];
+    let mut len = path.len() as u32;
+    unsafe {
+        let handle = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
+        QueryFullProcessImageNameW(
+            *handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(path.as_mut_ptr()),
+            &mut len,
+        )
+        .ok()?;
+    }
+    String::from_utf16(&path[..len as usize]).ok()
+}
+
+// Keep executable paths out of UI data. A stale slider handle must not target
+// the same app running on a different device.
+fn app_key(endpoint: &str, identity: &str) -> String {
+    let mut hash = DefaultHasher::new();
+    (endpoint, identity.to_lowercase()).hash(&mut hash);
+    format!("{:016x}", hash.finish())
+}
+
+fn can_select(outputs: &[Output], id: &str) -> bool {
+    !id.is_empty() && !id.contains('\0') && outputs.iter().any(|output| output.id == id)
+}
+
+fn write_group<T>(
+    sessions: impl Iterator<Item = (String, T)>,
+    id: &str,
+    level: u8,
+    mut set: impl FnMut(T, f32) -> Option<f32>,
+) -> bool {
+    let level = level.min(100);
+    let mut matched = false;
+    let mut verified = true;
+    for (key, volume) in sessions {
+        if key == id {
+            matched = true;
+            let actual = set(volume, f32::from(level) / 100.);
+            verified &= actual.and_then(percentage) == Some(level);
+        }
+    }
+    matched && verified
+}
+
+fn grouped(sessions: impl Iterator<Item = AppVolume>) -> Vec<AppVolume> {
+    let mut apps = HashMap::<String, AppVolume>::new();
+    for session in sessions {
+        apps.entry(session.id.clone())
+            .and_modify(|app| app.level = app.level.max(session.level))
+            .or_insert(session);
+    }
+    let mut apps: Vec<_> = apps.into_values().collect();
+    apps.sort_by_cached_key(|app| (app.name.to_lowercase(), app.id.clone()));
+    apps
+}
+
+fn percentage(value: f32) -> Option<u8> {
+    value
+        .is_finite()
+        .then(|| (value.clamp(0.0, 1.0) * 100.).round() as u8)
+}
+
+fn toggle_target(before: Option<(&str, bool)>, current: (&str, bool)) -> Option<bool> {
+    (before == Some(current)).then_some(!current.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixer_groups_by_identity_uses_highest_level_and_sorts_stably() {
+        let volume = |id: &str, name: &str, level| AppVolume {
+            id: id.into(),
+            name: name.into(),
+            level,
+        };
+        let sessions = [
+            volume("b", "Player", 15),
+            volume("a", "Player", 0),
+            volume("c", "browser", 10),
+            volume("b", "Player", 32),
+        ];
+        let expected = vec![
+            volume("c", "browser", 10),
+            volume("a", "Player", 0),
+            volume("b", "Player", 32),
+        ];
+        assert_eq!(grouped(sessions.iter().cloned()), expected);
+        assert_eq!(grouped(sessions.into_iter().rev()), expected);
+    }
+
+    #[test]
+    fn missing_devices_are_distinct_from_zero_volume_and_unmuted() {
+        let empty = Snapshot::default();
+        assert_eq!(
+            (empty.mic_muted, empty.master, empty.track),
+            (None, None, None)
+        );
+        assert_eq!(percentage(f32::NAN), None);
+        assert_eq!(percentage(f32::INFINITY), None);
+        assert_eq!(percentage(0.0), Some(0));
+        assert_eq!(percentage(0.529), Some(53));
+        assert_eq!(percentage(1.0001), Some(100));
+    }
+
+    #[test]
+    fn stale_mic_click_never_unmutes_a_new_or_externally_muted_input() {
+        assert_eq!(toggle_target(None, ("usb", true)), None);
+        assert_eq!(toggle_target(Some(("jack", true)), ("usb", true)), None);
+        assert_eq!(toggle_target(Some(("usb", false)), ("usb", true)), None);
+        assert_eq!(
+            toggle_target(Some(("usb", true)), ("usb", true)),
+            Some(false)
+        );
+        assert_eq!(
+            toggle_target(Some(("usb", false)), ("usb", false)),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn group_ids_are_scoped_to_an_executable_and_endpoint() {
+        let app = app_key("speakers", r"C:\tools\Player.exe");
+        assert_eq!(app, app_key("speakers", r"c:\TOOLS\player.exe"));
+        assert_ne!(app, app_key("headphones", r"C:\tools\Player.exe"));
+        assert_ne!(app, app_key("speakers", r"D:\tools\Player.exe"));
+        assert!(!app.contains("tools"));
+    }
+
+    #[test]
+    fn output_must_still_be_an_active_render_endpoint() {
+        let outputs = [Output {
+            id: "active".into(),
+            name: "speakers".into(),
+            selected: false,
+        }];
+        assert!(!can_select(&outputs, "unplugged"));
+        assert!(!can_select(&outputs, "active\0suffix"));
+        assert!(!can_select(&outputs, "speakers"));
+        assert!(can_select(&outputs, "active"));
+    }
+
+    #[test]
+    fn writes_every_group_member_and_checks_actual_level() {
+        let sessions = || [("one".to_owned(), 1), ("two".into(), 2), ("one".into(), 3)].into_iter();
+        let mut writes = vec![];
+        assert!(write_group(sessions(), "one", 75, |key, scalar| {
+            writes.push((key, scalar));
+            Some(scalar)
+        }));
+        assert_eq!(writes, [(1, 0.75), (3, 0.75)]);
+        assert!(!write_group(sessions(), "gone", 50, |_, _| panic!(
+            "unexpected write"
+        )));
+        assert!(!write_group(sessions(), "one", 70, |_, _| Some(0.0)));
+        assert!(!write_group(sessions(), "two", 0, |_, _| None));
+        assert!(write_group(sessions(), "two", 255, |_, value| (value
+            == 1.0)
+            .then_some(value)));
+    }
+}
