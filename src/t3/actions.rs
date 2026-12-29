@@ -189,6 +189,10 @@ fn launch_body(req: &Launch, project: &str, catalog: &Catalog, id: &str) -> Resu
     )
 }
 fn manage(t: &Thread, action: Organize) -> Result<Value> {
+    ensure!(
+        !t.child && t.parent.is_empty() && !t.detached,
+        "Open the parent or destination thread in T3."
+    );
     let kind = match action {
         Organize::Pin => "pin",
         Organize::Unpin => "unpin",
@@ -253,6 +257,10 @@ pub(crate) fn perform(link: &mut Link, s: &Sidebar, cfg: &Catalog, a: &Action) -
             Outcome::Started(id)
         }
         Action::Manage(id, op) => {
+            ensure!(
+                !matches!(op, Organize::Snooze(_)) || !s.child_waiting(id),
+                "Answer the pending child request first."
+            );
             link.call(DISPATCH, manage(get(id)?, *op)?)?;
             Outcome::Changed(id.clone())
         }
@@ -278,24 +286,53 @@ pub(crate) fn perform(link: &mut Link, s: &Sidebar, cfg: &Catalog, a: &Action) -
                 "orchestration.getFullThreadDiff",
                 json!({"threadId":id,"toTurnCount":to}),
             )?;
-            let combined = text(&result["diff"]);
-            let patch: String = if !combined.is_empty() {
-                combined.into()
-            } else {
-                array(&result["repositories"])
-                    .iter()
-                    .filter_map(|r| r["diff"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
-            Outcome::Patch(id.clone(), patch)
+            Outcome::Patch(id.clone(), collect_patch(&result))
         }
         _ => anyhow::bail!("This is a local command."),
     })
 }
+pub fn collect_patch(result: &Value) -> String {
+    let mut patch = text(&result["diff"]).to_string();
+    for repo in array(&result["repositories"]) {
+        let changes = text(&repo["diff"]);
+        if changes.is_empty() {
+            continue;
+        }
+        if !patch.is_empty() {
+            patch.push('\n')
+        }
+        patch.push_str(&format!(
+            "Repository · {}\n{}",
+            repo["repositoryPath"]
+                .as_str()
+                .unwrap_or_else(|| text(&repo["name"])),
+            changes
+        ))
+    }
+    patch
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn t3_keeps_main_and_tracked_diffs() {
+        assert_eq!(
+            collect_patch(
+                &json!({"diff":"root","repositories":[{"diff":"patch","repositoryPath":"folder"}]})
+            ),
+            "root\nRepository · folder\npatch"
+        );
+    }
+    #[test]
+    fn t3_child_cannot_be_managed_directly() {
+        let t = Thread {
+            parent: "parent".into(),
+            id: "child".into(),
+            ..Default::default()
+        };
+        assert!(manage(&t, Organize::Stop).is_err());
+        assert!(manage(&t, Organize::Pin).is_err());
+    }
     #[test]
     fn t3_no_delivery_confusion() {
         let mut t = Thread {

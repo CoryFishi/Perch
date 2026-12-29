@@ -22,6 +22,10 @@ pub struct Chat {
 }
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Request {
+    pub connection: String,
+    pub origin: Value,
+    pub app_name: String,
+    pub supports_feedback: bool,
     pub id: String,
     pub thread: String,
     pub kind: String,
@@ -43,6 +47,7 @@ pub struct Decision {
 }
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Question {
+    pub initial: String,
     pub id: String,
     pub title: String,
     pub header: String,
@@ -54,6 +59,7 @@ pub struct Question {
 }
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Choice {
+    pub preview: String,
     pub label: String,
     pub value: String,
     pub description: String,
@@ -159,6 +165,16 @@ impl Detail {
                 .find(|i| i["requestId"] == id && i["type"] == want)
                 .unwrap_or(&Value::Null);
             let mut r = Request {
+                origin: json!([
+                    v["eventLogId"],
+                    row["projectId"],
+                    row["providerInstanceId"],
+                    row["handoff"],
+                    item["options"],
+                    raw_request["createdAt"]
+                ]),
+                app_name: text(&item["appName"]).into(),
+                supports_feedback: cap["supportsFeedback"] == true,
                 thread: d.id.clone(),
                 id: id.to_string(),
                 kind: kind.into(),
@@ -174,6 +190,7 @@ impl Detail {
                         .iter()
                         .map(|o| Choice {
                             label: text(&o["label"]).into(),
+                            preview: text(&o["preview"]).into(),
                             value: o["value"]
                                 .as_str()
                                 .unwrap_or_else(|| text(&o["label"]))
@@ -182,6 +199,7 @@ impl Detail {
                         })
                         .collect();
                     r.questions.push(Question {
+                        initial: text(&q["initialAnswer"]).into(),
                         id: text(&q["id"]).into(),
                         header: text(&q["header"]).into(),
                         title: text(&q["question"]).into(),
@@ -251,6 +269,11 @@ impl Detail {
                 }
                 r.active =
                     !special && !incomplete && cap["type"] == "live" && !r.options.is_empty();
+            }
+            if cap["type"] == "live" && r.session.is_empty()
+                || matches!(text(&row["handoff"]["state"]), "departing" | "departed")
+            {
+                r.active = false;
             }
             if !r.active && r.warning.is_empty() {
                 r.warning="Open T3 to review this request. Its full details or live response are unavailable.".into()
@@ -326,6 +349,21 @@ mod tests {
            "turnItems":[{"type":"approval_request","requestId":"x","prompt":"cargo test","options":[{"decision":"accept","label":"Allow once"},{"decision":"acceptForSession","label":"Allow session","scope":"session"}]}],
            "messages":[{"role":"user","text":"Test my changes"}]
         }})
+    }
+    #[test]
+    fn t3_decision_cannot_cross_environments_or_sessions() {
+        let mut v = fixture();
+        v["eventLogId"] = json!("alpha");
+        let before = Detail::parse(&v);
+        v["eventLogId"] = json!("beta");
+        let d = Detail::parse(&v);
+        assert!(
+            d.reply(&before.requests[0], &Response::Decide("accept".into()))
+                .is_err()
+        );
+        v["projection"]["runtimeRequests"][0]["responseCapability"]["providerSessionId"] =
+            json!("");
+        assert!(!Detail::parse(&v).requests[0].active);
     }
     #[test]
     fn t3_approval_bound_to_live_request_and_server_options() {

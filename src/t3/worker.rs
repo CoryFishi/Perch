@@ -226,6 +226,7 @@ fn run(base: PathBuf, rx: Receiver<Action>, tx: Sender<Event>) {
         }
         if matches!(action, Some(Action::Reconnect)) {
             session = None;
+            let _ = tx.send(Event::Offline("Reconnecting to T3…".to_string()));
             retry = Instant::now();
             failure.clear();
             continue;
@@ -239,6 +240,12 @@ fn run(base: PathBuf, rx: Receiver<Action>, tx: Sender<Event>) {
         }
         if session.is_none() {
             let requested = action.as_ref().is_some_and(launches);
+            if action.is_some() && !requested {
+                let _ = tx.send(Event::Failed(
+                    "The connection changed. Reopen the thread to continue.".into(),
+                ));
+                continue;
+            }
             let result = (|| -> Result<Session> {
                 if !transport::can_connect(&base) {
                     ensure!(requested, "T3 Code is offline.");
@@ -306,6 +313,14 @@ fn run(base: PathBuf, rx: Receiver<Action>, tx: Sender<Event>) {
                     }
                 }
             }
+        }
+        if server.link.broken {
+            let _ = tx.send(Event::Offline(
+                "T3 disconnected. Check its last action before retrying.".into(),
+            ));
+            session = None;
+            retry = Instant::now() + Duration::from_secs(3);
+            continue;
         }
         if let Err(e) = server.tick(&base, &tx, view.as_deref()) {
             let _ = tx.send(Event::Offline(e.to_string()));

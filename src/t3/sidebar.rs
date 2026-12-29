@@ -77,6 +77,7 @@ pub struct Thread {
     pub group: String,
     pub group_name: String,
     pub parent: String,
+    pub child: bool,
     pub created: i64,
     pub updated: i64,
     pub sent: i64,
@@ -97,8 +98,9 @@ pub struct Thread {
 impl Thread {
     pub fn parse(v: &Value) -> Self {
         let req = &v["pendingRuntimeRequest"];
-        let child =
-            v["lineage"]["relationshipToParent"] == "subagent" || v["lineage"]["sideChat"] == true;
+        let child = v["lineage"]["relationshipToParent"] == "subagent"
+            || v["lineage"]["sideChat"] == true
+            || v["lineage"]["workflowStep"] == true;
         let snoozed = ts(&v["snoozedAt"]);
         let completed = ts(&v["latestRunCompletedAt"]);
         let bad = v["status"] == "failed";
@@ -130,6 +132,7 @@ impl Thread {
             snooze: if wake { 0 } else { ts(&v["snoozedUntil"]) },
             group: text(&v["group"]["id"]).into(),
             group_name: text(&v["group"]["name"]).into(),
+            child,
             parent: if child {
                 text(&v["lineage"]["parentThreadId"]).into()
             } else {
@@ -138,10 +141,13 @@ impl Thread {
             created: ts(&v["createdAt"]),
             updated: ts(&v["updatedAt"]),
             completed,
-            sent: ts(&v["latestUserAuthoredMessageAt"]).max(ts(&v["latestUserMessageAt"])),
+            sent: ts(v
+                .get("latestUserAuthoredMessageAt")
+                .unwrap_or(&v["latestRunRequestedAt"])),
             requested: ts(&v["latestRunRequestedAt"]),
             error: text(&v["lastError"]).chars().take(600).collect(),
-            detached: !v["movedTo"].is_null(),
+            detached: !v["movedTo"].is_null()
+                || matches!(text(&v["handoff"]["state"]), "departing" | "departed"),
             pin_key: text(&v["pinOrderKey"]).into(),
             active_key: text(&v["activeOrderKey"]).into(),
             active_at: ts(&v["activeOrderAt"]),
@@ -289,13 +295,22 @@ impl Sidebar {
         }
         true
     }
+    pub fn child_waiting(&self, id: &str) -> bool {
+        self.children.get(id).is_some_and(|c| {
+            c.iter().any(|child| {
+                self.threads
+                    .get(child)
+                    .is_some_and(|t| !t.request.is_empty())
+            })
+        })
+    }
     pub fn sort(&mut self, now: i64) {
         self.children.clear();
         let mut visible = Vec::new();
         let mut pinned = HashSet::new();
         for row in self.threads.values() {
             let t = &**row;
-            if !t.parent.is_empty() && self.threads.contains_key(&t.parent) {
+            if t.child {
                 self.children
                     .entry(t.parent.clone())
                     .or_default()
@@ -312,13 +327,14 @@ impl Sidebar {
         }
         let mut parts: [Vec<&Thread>; 5] = Default::default();
         for &t in &visible {
-            let category = if t.snooze > now {
+            let category = if t.snooze > now && !self.child_waiting(&t.id) {
                 Section::Snoozed
             } else if t.settled {
                 Section::Settled
             } else if t.pinned || pinned.contains(&t.group) {
                 Section::Pinned
             } else if self.working
+                && !self.by_sent
                 && t.group.is_empty()
                 && !t.guest
                 && t.request.is_empty()
@@ -362,14 +378,23 @@ impl Sidebar {
                 }
                 Section::Working => rows.sort_by_key(|t| (Reverse(t.created.max(t.sent)), &t.id)),
                 Section::Snoozed => rows.sort_by_key(|t| (t.snooze, &t.id)),
-                Section::Settled => rows
-                    .sort_by_key(|t| (Reverse(t.settled_at.max(t.completed).max(t.sent)), &t.id)),
+                Section::Settled => rows.sort_by_key(|t| {
+                    (
+                        Reverse(if t.settled_at > 0 {
+                            t.settled_at
+                        } else {
+                            t.requested.max(t.completed).max(t.sent).max(t.updated)
+                        }),
+                        &t.id,
+                    )
+                }),
             }
             let mut groups: HashMap<&str, Vec<&Thread>> = HashMap::new();
             for &t in rows.iter().filter(|t| !t.group.is_empty()) {
                 groups.entry(&t.group).or_default().push(t)
             }
-            let first = matches!(section, Section::Active | Section::Working) && !self.by_sent;
+            let first = section == Section::Snoozed
+                || (matches!(section, Section::Active | Section::Working) && !self.by_sent);
             if first {
                 rows.sort_by_key(|t| t.group.is_empty());
             }
@@ -467,6 +492,19 @@ fn rows(shell: &Value, working: bool, now: i64) -> Vec<(Section, String)> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn t3_handoff_and_workflow_rows() {
+        let shell = json!({"threads":[{"id":"away","handoff":{"state":"departed"}},
+            {"id":"child","lineage":{"relationshipToParent":"subagent","parentThreadId":"gone"}},
+            {"id":"step","lineage":{"workflowStep":true}},
+            {"id":"hold","snoozedUntil":"2099-07-08T00:00:00Z"},
+            {"id":"ask","lineage":{"parentThreadId":"hold","relationshipToParent":"subagent"},"pendingRuntimeRequest":{"kind":"user_input","id":"r"}}
+        ]});
+        let s = Sidebar::from_value(&shell, true, false, 0);
+        assert!(s.threads["away"].detached);
+        assert_eq!(s.order.len(), 2);
+        assert!(s.order.contains(&(Section::Active, "hold".to_string())));
+    }
     #[test]
     fn t3_pinned_groups_and_snoozes_match_the_sidebar() {
         let shell = json!({"threads":[

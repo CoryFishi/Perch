@@ -131,6 +131,7 @@ pub struct Link {
     last_ping: Instant,
     pub port: u16,
     pub broken: bool,
+    generation: String,
 }
 impl Link {
     pub fn connect(base: &Path, read_only: bool) -> Result<Self> {
@@ -169,6 +170,7 @@ impl Link {
             last_ping: now,
             port,
             broken: false,
+            generation: super::actions::uid(),
         })
     }
     fn get(&self, path: &str) -> Result<Value> {
@@ -208,7 +210,10 @@ impl Link {
         let raw = self.get(&format!(
             "/api/orchestration/threads/{id}/bounded?deferWork=1"
         ))?;
-        let detail = super::Detail::parse(&raw);
+        let mut detail = super::Detail::parse(&raw);
+        for r in &mut detail.requests {
+            r.connection.clone_from(&self.generation);
+        }
         ensure!(detail.id == id, "T3 returned a different thread.");
         Ok(detail)
     }
