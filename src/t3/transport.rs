@@ -38,7 +38,10 @@ pub(super) fn thread_link(environment: &str, id: &str) -> Result<String> {
         valid_id(environment) && valid_thread_id(id),
         "Open this thread from T3 Code."
     );
-    Ok(format!("t3code://threads/{environment}/{id}"))
+    Ok(format!(
+        "t3code://threads/{environment}/{}",
+        thread_segment(id)
+    ))
 }
 
 pub(super) fn desktop_destination(
@@ -281,7 +284,8 @@ impl Link {
     pub fn detail(&mut self, id: &str) -> Result<super::Detail> {
         ensure!(valid_thread_id(id), "Invalid T3 thread reference.");
         let raw = self.get(&format!(
-            "/api/orchestration/threads/{id}/bounded?deferWork=1"
+            "/api/orchestration/threads/{}/bounded?deferWork=1",
+            thread_segment(id)
         ))?;
         let mut detail = super::Detail::parse(&raw);
         ensure!(detail.id == id, "T3 returned a different thread.");
@@ -435,11 +439,22 @@ impl Link {
         bail!("No confirmation from T3. Check the thread before trying again.")
     }
 }
+/// Agent-created threads have composite IDs such as `thread:project:<id>:<id>`.
+/// T3 percent-encodes IDs nested inside them, so `%3A` and `%25` are literal text.
 pub(super) fn valid_thread_id(id: &str) -> bool {
-    valid_id(id)
-        || id
-            .strip_prefix("mcp:launch:")
-            .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+    id.len() <= 1024
+        && id.split(':').all(|part| {
+            let plain = part.replace("%3A", "").replace("%25", "");
+            !part.is_empty()
+                && plain
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+}
+
+/// A valid thread ID as one URL path segment. The receiver decodes it once.
+fn thread_segment(id: &str) -> String {
+    id.replace('%', "%25")
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -463,6 +478,31 @@ mod tests {
             assert!(thread_link("env", input).is_err());
             assert!(thread_link(input, "thread").is_err());
         }
+    }
+    #[test]
+    fn composite_thread_ids_are_accepted_and_escaped_once() {
+        for id in [
+            "7c811d08-1d0c-476a-9670-e88a7bf687fe",
+            "mcp:000501d2-ff90-4c26-bac6-75e51fa6d91f",
+            "thread:project:3c401717-693a-4053-b4b2-1531758d943c:7c811d08-1d0c-476a-9670-e88a7bf687fe",
+            "thread:mcp:74e8edf3:round1:0",
+        ] {
+            assert_eq!(
+                thread_link("env", id).unwrap(),
+                format!("t3code://threads/env/{id}")
+            );
+        }
+        assert_eq!(
+            thread_link("env", "thread:delegated-task:command%3Amcp%253Atask").unwrap(),
+            "t3code://threads/env/thread:delegated-task:command%253Amcp%25253Atask"
+        );
+        for bad in [
+            "thread:", ":a", "a::b", "a:../b", "a:b?c", "a%2Fb", "a%", "a%3",
+        ] {
+            assert!(!valid_thread_id(bad), "{bad}");
+        }
+        assert!(!valid_thread_id(&"a".repeat(1025)));
+        assert!(!valid_id("thread:project"));
     }
     #[test]
     fn desktop_shortcut_is_bound_to_the_saved_machine_and_thread() {

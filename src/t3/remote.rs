@@ -487,14 +487,7 @@ mod tests {
         assert!(confirmed_thread(&receipt, "away", None).is_err());
         receipt["link"] = json!("https://example.invalid/");
         assert!(confirmed_thread(&receipt, "local", None).is_err());
-        for bad in [
-            "mcp:launch:abc",
-            "mcp:launch:../other",
-            "x/y",
-            "t%2Fz",
-            "a?prompt=b",
-            "other:thread",
-        ] {
+        for bad in ["mcp:launch:../other", "x/y", "t%2Fz", "a?prompt=b"] {
             assert!(!valid_thread_id(bad));
         }
     }

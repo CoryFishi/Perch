@@ -536,7 +536,11 @@ mod tests {
                 let url = transport::desktop_destination(&catalog, &e.id, Some(&thread.id))?;
                 assert_eq!(
                     url,
-                    Some(format!("t3code://threads/{}/{}", e.id, thread.id))
+                    Some(format!(
+                        "t3code://threads/{}/{}",
+                        e.id,
+                        thread.id.replace('%', "%25")
+                    ))
                 );
             }
             println!(
