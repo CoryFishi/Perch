@@ -19,7 +19,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{Interface, Owned, PWSTR};
 
-use super::{AppVolume, Output, Snapshot, policy};
+use super::{AppVolume, Command, Output, Snapshot, policy};
 
 #[derive(Default)]
 pub(super) struct Audio {
@@ -94,7 +94,9 @@ impl Audio {
                 unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER) }.ok();
         }
         let Some(devices) = self.devices.as_ref() else {
+            snapshot.mic_id = None;
             snapshot.mic_muted = None;
+            snapshot.output_id = None;
             snapshot.master = None;
             snapshot.outputs.clear();
             snapshot.apps.clear();
@@ -102,6 +104,8 @@ impl Audio {
         };
         Endpoint::update(&mut self.input, devices, eCapture);
         let changed = Endpoint::update(&mut self.output, devices, eRender);
+        snapshot.mic_id = self.input.as_ref().map(|input| input.id.clone());
+        snapshot.output_id = self.output.as_ref().map(|output| output.id.clone());
         snapshot.mic_muted = self.input.as_mut().and_then(|input| {
             input.read(|v| unsafe { v.GetMute() }.ok().map(|value| value.as_bool()))
         });
@@ -109,8 +113,8 @@ impl Audio {
             output.read(|v| percentage(unsafe { v.GetMasterVolumeLevelScalar() }.ok()?))
         });
         if details || changed {
-            let selected = self.output.as_ref().map(|device| device.id.as_str());
-            snapshot.outputs = render_devices(devices, selected).unwrap_or_default();
+            snapshot.outputs =
+                render_devices(devices, snapshot.output_id.as_deref()).unwrap_or_default();
             snapshot.apps = self
                 .output
                 .as_ref()
@@ -129,12 +133,13 @@ impl Audio {
         (output.id == current).then_some(output)
     }
 
-    pub(super) fn set_master(&self, level: u8) -> Option<()> {
+    pub(super) fn set_master(&self, command: &Command, worker: &Snapshot) -> Option<()> {
         let output = self.current_output()?;
         let volume = output.volume.as_ref()?;
-        let level = level.min(100);
+        let level = master_target(command, worker, &output.id)?;
         unsafe { volume.SetMasterVolumeLevelScalar(f32::from(level) / 100., ptr::null()) }.ok()?;
         let actual = percentage(unsafe { volume.GetMasterVolumeLevelScalar() }.ok()?)?;
+        self.current_output()?;
         // Hardware volume steps can quantize the requested scalar.
         (actual.abs_diff(level) <= 1).then_some(())
     }
@@ -153,13 +158,16 @@ impl Audio {
         .then_some(())
     }
 
-    pub(super) fn toggle_mic(&self, last_mute: Option<bool>) -> Option<()> {
+    pub(super) fn set_mic(&self, command: &Command, worker: &Snapshot) -> Option<()> {
         let input = self.input.as_ref()?;
         let devices = self.devices.as_ref()?;
         let (_, id) = default_device(devices, eCapture, eConsole)?;
+        if input.id != id {
+            return None;
+        }
         let volume = input.volume.as_ref()?;
         let actual = unsafe { volume.GetMute() }.ok()?.as_bool();
-        let target = toggle_target(last_mute.map(|m| (input.id.as_str(), m)), (&id, actual))?;
+        let target = mic_target(command, worker, (&id, actual))?;
         unsafe { volume.SetMute(target, ptr::null()) }.ok()?;
         let verified = unsafe { volume.GetMute() }.ok()?.as_bool();
         let (_, current) = default_device(devices, eCapture, eConsole)?;
@@ -308,8 +316,29 @@ fn percentage(value: f32) -> Option<u8> {
         .then(|| (value.clamp(0.0, 1.0) * 100.).round() as u8)
 }
 
-fn toggle_target(before: Option<(&str, bool)>, current: (&str, bool)) -> Option<bool> {
-    (before == Some(current)).then_some(!current.1)
+// Compare the user's original intent against both the worker's latest observation
+// and a fresh read. Never derive the requested action from a newer mute state.
+fn mic_target(cmd: &Command, worker: &Snapshot, current: (&str, bool)) -> Option<bool> {
+    let Command::SetMic {
+        id,
+        expected_muted,
+        muted,
+    } = cmd
+    else {
+        return None;
+    };
+    let shown = (id.as_str(), *expected_muted);
+    let latest = worker.mic_id.as_deref().zip(worker.mic_muted);
+    (!id.is_empty() && latest == Some(shown) && current == shown).then_some(*muted)
+}
+
+fn master_target(cmd: &Command, worker: &Snapshot, current: &str) -> Option<u8> {
+    let Command::SetMaster { id, level } = cmd else {
+        return None;
+    };
+    worker.master?;
+    (!id.is_empty() && worker.output_id.as_ref() == Some(id) && current == id)
+        .then_some((*level).min(100))
 }
 
 #[cfg(test)]
@@ -353,18 +382,45 @@ mod tests {
     }
 
     #[test]
-    fn stale_mic_click_never_unmutes_a_new_or_externally_muted_input() {
-        assert_eq!(toggle_target(None, ("usb", true)), None);
-        assert_eq!(toggle_target(Some(("jack", true)), ("usb", true)), None);
-        assert_eq!(toggle_target(Some(("usb", false)), ("usb", true)), None);
+    fn queued_mic_click_cannot_unmute_after_a_worker_refresh_or_hardware_change() {
+        let shown = Snapshot {
+            mic_id: Some("usb".into()),
+            mic_muted: Some(false),
+            ..Snapshot::default()
+        };
+        let mute = shown.toggle_mic().unwrap();
+        let mut worker = shown;
+        assert_eq!(mic_target(&mute, &worker, ("usb", false)), Some(true));
+        assert_eq!(mic_target(&mute, &worker, ("usb", true)), None);
+        worker.mic_muted = Some(true);
+        assert_eq!(mic_target(&mute, &worker, ("usb", true)), None);
+        let unmute = worker.toggle_mic().unwrap();
+        assert_eq!(mic_target(&unmute, &worker, ("usb", true)), Some(false));
+        assert_eq!(mic_target(&unmute, &worker, ("jack", true)), None);
+        worker.mic_id = Some("jack".into());
+        assert_eq!(mic_target(&unmute, &worker, ("jack", true)), None);
+        assert_eq!(mic_target(&unmute, &worker, ("usb", true)), None);
         assert_eq!(
-            toggle_target(Some(("usb", true)), ("usb", true)),
-            Some(false)
+            mic_target(&unmute, &Snapshot::default(), ("usb", true)),
+            None
         );
-        assert_eq!(
-            toggle_target(Some(("usb", false)), ("usb", false)),
-            Some(true)
-        );
+    }
+
+    #[test]
+    fn queued_master_drag_keeps_the_original_output_identity() {
+        let shown = Snapshot {
+            output_id: Some("monitor".into()),
+            master: Some(7),
+            ..Snapshot::default()
+        };
+        let drag = shown.set_master(80).unwrap();
+        let mut worker = shown;
+        assert_eq!(master_target(&drag, &worker, "monitor"), Some(80));
+        assert_eq!(master_target(&drag, &worker, "headphones"), None);
+        worker.output_id = Some("headphones".into());
+        assert_eq!(master_target(&drag, &worker, "headphones"), None);
+        assert_eq!(master_target(&drag, &worker, "monitor"), None);
+        assert_eq!(master_target(&drag, &Snapshot::default(), "monitor"), None);
     }
 
     #[test]

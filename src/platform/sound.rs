@@ -17,12 +17,35 @@ mod spotify;
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     /// Default recording endpoint only. None means unavailable.
+    pub mic_id: Option<String>,
     pub mic_muted: Option<bool>,
+    pub output_id: Option<String>,
     pub outputs: Vec<Output>,
     pub master: Option<u8>,
     pub apps: Vec<AppVolume>,
     pub track: Option<Track>,
     pub error: Option<String>,
+}
+
+impl Snapshot {
+    /// Build at render time so a queued click carries the exact state the user saw.
+    pub fn toggle_mic(&self) -> Option<Command> {
+        let expected_muted = self.mic_muted?;
+        Some(Command::SetMic {
+            id: self.mic_id.clone()?,
+            expected_muted,
+            muted: !expected_muted,
+        })
+    }
+
+    /// Use the rendered output ID throughout a slider drag.
+    pub fn set_master(&self, level: u8) -> Option<Command> {
+        self.master?;
+        Some(Command::SetMaster {
+            id: self.output_id.clone()?,
+            level,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,10 +72,17 @@ pub struct Track {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     MixerVisible(bool),
-    SetMaster(u8),
+    SetMaster {
+        id: String,
+        level: u8,
+    },
     SetApp(String, u8),
     SelectOutput(String),
-    ToggleMic,
+    SetMic {
+        id: String,
+        expected_muted: bool,
+        muted: bool,
+    },
     PlayPause,
     Next,
     OpenSpotify,
@@ -165,10 +195,10 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
                 }
                 continue;
             }
-            Command::SetMaster(level) => {
+            Command::SetMaster { .. } => {
                 next_audio = now;
                 audio
-                    .set_master(level)
+                    .set_master(&command, &snapshot)
                     .ok_or("Couldn’t confirm the output volume.")
             }
             Command::SetApp(id, level) => {
@@ -185,10 +215,10 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
                     .select(&id)
                     .ok_or("Couldn’t confirm the output. Choose it in Sound settings.")
             }
-            Command::ToggleMic => {
+            Command::SetMic { .. } => {
                 next_audio = now;
                 audio
-                    .toggle_mic(snapshot.mic_muted)
+                    .set_mic(&command, &snapshot)
                     .ok_or("Check the default microphone and try again.")
             }
             Command::PlayPause | Command::Next => {
@@ -243,11 +273,15 @@ fn next_command(
     requests: &Receiver<Command>,
     queued: &mut Option<Command>,
 ) -> Command {
-    if matches!(first, Command::SetMaster(_) | Command::SetApp(..)) {
+    if matches!(first, Command::SetMaster { .. } | Command::SetApp(..)) {
         while let Ok(next) = requests.try_recv() {
             match (&first, &next) {
-                (Command::SetMaster(_), Command::SetMaster(_)) => first = next,
-                (Command::SetApp(a, _), Command::SetApp(b, _)) if a == b => first = next,
+                (Command::SetMaster { id: a, .. }, Command::SetMaster { id: b, .. })
+                | (Command::SetApp(a, _), Command::SetApp(b, _))
+                    if a == b =>
+                {
+                    first = next
+                }
                 _ => {
                     *queued = Some(next);
                     break;
@@ -292,11 +326,21 @@ mod tests {
     #[test]
     fn drag_coalescing_preserves_order_across_devices_and_actions() {
         let (tx, rx) = mpsc::channel();
+        let master = |id: &str, level| Command::SetMaster {
+            id: id.into(),
+            level,
+        };
+        let mic = Command::SetMic {
+            id: "mic".into(),
+            expected_muted: true,
+            muted: false,
+        };
         for cmd in [
-            Command::SetMaster(22),
-            Command::SetMaster(33),
-            Command::ToggleMic,
-            Command::SetMaster(44),
+            master("a", 22),
+            master("a", 33),
+            master("b", 35),
+            mic.clone(),
+            master("a", 44),
             Command::SetApp("one".into(), 0),
             Command::SetApp("one".into(), 7),
             Command::SetApp("two".into(), 3),
@@ -312,13 +356,52 @@ mod tests {
         assert_eq!(
             result,
             [
-                Command::SetMaster(33),
-                Command::ToggleMic,
-                Command::SetMaster(44),
+                master("a", 33),
+                master("b", 35),
+                mic,
+                master("a", 44),
                 Command::SetApp("one".into(), 7),
                 Command::SetApp("two".into(), 3)
             ]
         );
+    }
+
+    #[test]
+    fn controls_bind_to_the_snapshot_the_user_saw() {
+        let shown = Snapshot {
+            mic_id: Some("usb".into()),
+            mic_muted: Some(false),
+            output_id: Some("speakers".into()),
+            master: Some(15),
+            ..Snapshot::default()
+        };
+        assert_eq!(
+            shown.toggle_mic(),
+            Some(Command::SetMic {
+                id: "usb".into(),
+                expected_muted: false,
+                muted: true
+            })
+        );
+        assert_eq!(
+            shown.set_master(22),
+            Some(Command::SetMaster {
+                id: "speakers".into(),
+                level: 22
+            })
+        );
+        let unknown = Snapshot {
+            mic_id: None,
+            output_id: None,
+            ..shown.clone()
+        };
+        assert!(unknown.toggle_mic().is_none() && unknown.set_master(50).is_none());
+        let unavailable = Snapshot {
+            mic_muted: None,
+            master: None,
+            ..shown
+        };
+        assert!(unavailable.toggle_mic().is_none() && unavailable.set_master(50).is_none());
     }
 
     #[test]
@@ -363,6 +446,13 @@ mod tests {
             usize::from(s.track.is_some())
         );
         assert!(selected <= 1);
+        assert!(s.mic_muted.is_none() || s.mic_id.as_ref().is_some_and(|id| !id.is_empty()));
+        assert!(s.master.is_none() || s.output_id.as_ref().is_some_and(|id| !id.is_empty()));
+        assert!(
+            s.outputs
+                .iter()
+                .all(|d| d.selected == (s.output_id.as_ref() == Some(&d.id)))
+        );
         assert!(s.master.is_none_or(|volume| volume <= 100));
         assert!(
             s.outputs
