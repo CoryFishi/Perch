@@ -1,0 +1,50 @@
+name: Bug report
+description: Report something that doesn't work as expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Is this a vulnerability?** [Report it privately](https://github.com/CoryFishi/Perch/security/advisories/new) instead.
+
+        This issue is public. Remove credentials, private prompts, and project or account names from text and screenshots.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Include what you expected and any error message.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+    validations:
+      required: true
+  - type: input
+    id: perch
+    attributes:
+      label: Perch version or commit
+      description: For a downloaded app, right-click Perch.exe and open Properties > Details.
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and build
+      description: Run winver to find it.
+    validations:
+      required: true
+  - type: input
+    id: t3
+    attributes:
+      label: T3 Code Nightly version
+      description: Only needed for problems with threads, projects or models.
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else?
+      description: For display problems, include the layout, Glass setting, monitors and scaling. Add screenshots if they help.
