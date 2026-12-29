@@ -8,9 +8,15 @@ The full run passed **81 tests**. The 64 library checks include Windows hardware
 
 The packaged executable passed all three native tests separately. Each launch checked that its bytes matched the release build. The package is a portable, unsigned Windows executable. It adds no startup entry.
 
-## Portable build and idle sample
+## Public Windows download
 
-The tested x64 executable is 9,949,696 bytes (9.49 MiB). Its SHA-256 is `E508A60739F956E8F8C2F33949A0CD9E8761D169C09E88D92DEFBBBD32231F5F`.
+The [v0.1.0 download](https://github.com/CoryFishi/Perch/releases/tag/v0.1.0) is a separate x64 build of the same Rust source. It includes the Visual C++ runtime and remaps local build paths. The executable is 10,097,152 bytes (9.63 MiB). Its SHA-256 is `78d519e5c3e50fb628049b2caf3146de3a4dc9b826ac9b05054eb3cfbb1156b3`.
+
+The release configuration passed 79 checks. Two tests require exclusive access to Perch and were left out while another instance was running. The upload binary passed read-only T3, Spotify and Windows sound discovery. Its seven demo screenshots matched the reviewed images byte for byte. The Windows import table showed no external Visual C++ runtime DLL dependency.
+
+## Original local build and idle sample
+
+The original local executable used for all 81 checks was 9,949,696 bytes (9.49 MiB). Its SHA-256 was `E508A60739F956E8F8C2F33949A0CD9E8761D169C09E88D92DEFBBBD32231F5F`.
 
 I launched the copy in `dist` in normal mode. The process connected to the local Nightly server. Its 462 × 46 window was hidden while a full-screen app was in front. From 11 to 79 seconds after launch, Windows reported a working set of 34.1 to 35.1 MiB and 12.9 to 13.4 MiB of private memory at the sample points. CPU time rose by 0.234 seconds over 68.09 seconds of wall time, about 0.34% of one logical processor. Peak working set through startup was 67.1 MiB. This short sample covers an idle, connected bar. Expanded panels, active agents and long diffs can use more resources.
 

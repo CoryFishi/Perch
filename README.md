@@ -4,9 +4,15 @@ A small Windows 11 bar for T3 Code, Spotify and Windows sound. Perch is an indep
 
 ![Compact Perch bar with sample work and music](docs/screens/bar.png)
 
+**[Download Perch.exe for Windows 11 (x64)](https://github.com/CoryFishi/Perch/releases/latest/download/Perch.exe)** · [Release notes and SHA-256 checksum](https://github.com/CoryFishi/Perch/releases/latest)
+
 ## Start here
 
-Open **Perch.exe** and press **Ctrl + Alt + Space**. Type a prompt and press **Enter** to start a Scratch thread. **Shift + Enter** inserts a line. **Esc** closes a menu, goes back or collapses the bar. When you collapse it, Perch tries to return focus to the previous window.
+Save **Perch.exe** in a folder you want to keep and open it. It's a portable, unsigned app. Windows may show a publisher warning. To verify the download, run `Get-FileHash .\Perch.exe -Algorithm SHA256` in PowerShell from the download folder and compare the hash with the one on the release page.
+
+Press **Ctrl + Alt + Space** to open Scratch. Type a prompt and press **Enter** to start a thread. **Shift + Enter** inserts a line. **Esc** closes a menu, goes back or collapses the bar. When you collapse it, Perch tries to return focus to the previous window.
+
+Use the local **T3 Code Nightly** desktop app for agent work. Sound controls run independently. To control Spotify, start playback in the Spotify desktop app.
 
 The app runs as your regular Windows user. It installs no service or startup entry. Launching it again reveals the existing bar. Right-click its **P** in the system tray to open Scratch, Threads, Sound or Settings, hide or show the bar, or quit.
 
