@@ -1,6 +1,9 @@
+use super::models::hint;
 use super::*;
+use crate::app::voice::{BARS, Stage};
 use iced::keyboard::{self, key::Named};
-use iced::widget::column;
+use iced::widget::{column, tooltip};
+use perch::platform::clipboard;
 
 pub(super) fn option(title: &str, desc: &str, on: bool, msg: Msg) -> El<'static> {
     let mut descs = column![strong(title, 13, if on { LILAC } else { INK })]
@@ -48,7 +51,164 @@ fn destination(title: &str, mark: El<'static>, value: &str, picker: Picker) -> E
     .into()
 }
 
+/// A line above the text box that comes and goes. Its place is always taken,
+/// because the box loses the keyboard when it moves among its siblings.
+fn slot(line: Option<El<'_>>) -> El<'_> {
+    let below = if line.is_some() { 9. } else { 0. };
+    container(line.unwrap_or_else(|| Space::new().into()))
+        .padding(iced::Padding::ZERO.bottom(below))
+        .into()
+}
+
+/// Space the controls take inside the box, below the text.
+const CONTROLS: u32 = 46;
+/// Space the attachments take above the text.
+const SHELF: u32 = 46;
+const BOX: u32 = 112;
+
+fn round(name: &str, on: bool, msg: Msg, bg: Color, fg: Color) -> El<'static> {
+    let (bg, fg) = if on { (bg, fg) } else { (LINE, MUTED) };
+    btn(
+        container(icon(name, 16, fg)).center(32),
+        on.then_some(msg),
+        bg,
+    )
+    .padding(0)
+    .style(move |theme, status| {
+        let mut style = btn_style(bg)(theme, status);
+        style.border = Border::default().rounded(16);
+        style
+    })
+    .into()
+}
+
+fn attachment(i: usize, file: &t3::Attachment) -> El<'static> {
+    let mark: El<'static> = match &file.preview {
+        Some(preview) => iced::widget::image(preview.clone())
+            .width(24)
+            .height(24)
+            .border_radius(5)
+            .into(),
+        None => container(icon("file", 16, LILAC)).center(24).into(),
+    };
+    fill(
+        row![
+            mark,
+            column![
+                line(short(&file.name, 15), 11, INK).font(HEAVY),
+                line(file.size_label(), 10, MUTED)
+            ],
+            btn(
+                container(icon("close", 12, SOFT)).center(20),
+                Some(Msg::Detach(i)),
+                TRANSPARENT
+            )
+            .padding(0)
+        ]
+        .spacing(6)
+        .align_y(Center),
+        LINE,
+        8,
+    )
+    .padding([3, 5])
+    .into()
+}
+
 impl App {
+    fn shelf(&self) -> El<'_> {
+        let mut shelf = Row::new().spacing(6).align_y(Center);
+        for (i, file) in self.files.iter().enumerate() {
+            shelf = shelf.push(attachment(i, file));
+        }
+        if self.gathering > 0 {
+            shelf = shelf.push(label("Reading…", 12, SOFT));
+        }
+        scrollable(shelf)
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(3).scroller_width(3),
+            ))
+            .width(Fill)
+            .into()
+    }
+
+    /// Replaces the controls while the user dictates.
+    fn dictation_bar(&self, stage: &Stage) -> El<'static> {
+        let mut bar = Row::new().spacing(8).align_y(Center).push(hint(
+            glyph("close", SOFT, Some(Msg::DropDictation)),
+            "Discard the recording",
+            tooltip::Position::Top,
+        ));
+        match stage {
+            Stage::Recording {
+                since,
+                levels,
+                finishing,
+                ..
+            } => {
+                let mut meter = Row::new().spacing(2).align_y(Center).height(24);
+                for i in 0..BARS {
+                    let level = (levels.len() + i)
+                        .checked_sub(BARS)
+                        .map_or(0., |i| levels[i]);
+                    meter = meter.push(
+                        fill(Space::new(), if level > 0. { LILAC } else { MUTED }, 1)
+                            .width(3)
+                            .height(3. + 19. * level),
+                    );
+                }
+                let seconds = since.elapsed().as_secs();
+                bar = bar
+                    .push(meter)
+                    .push(label(
+                        format!("{}:{:02}", seconds / 60, seconds % 60),
+                        12,
+                        SOFT,
+                    ))
+                    .push(space())
+                    .push(hint(
+                        round("check", !finishing, Msg::FinishDictation, LILAC, DARK),
+                        "Add the words to your message · Enter",
+                        tooltip::Position::Top,
+                    ));
+            }
+            Stage::Failed(_) => {
+                bar = bar
+                    .push(label("Your recording is still here", 12, AMBER))
+                    .push(space())
+                    .push(chip("Try again", Msg::RetryDictation, WARN, AMBER));
+            }
+            _ => bar = bar.push(label("Transcribing…", 12, LILAC)),
+        }
+        bar.into()
+    }
+
+    /// Anything the user should know before sending a new thread.
+    fn notice_line(&self, uncertain: bool) -> Option<El<'_>> {
+        let line = |mark, text, color| {
+            row![icon(mark, 14, color), label(text, 12, color)]
+                .spacing(6)
+                .align_y(Center)
+        };
+        Some(if uncertain {
+            line("alert", "Check T3 for this thread first", AMBER)
+                .push(space())
+                .push(chip("Allow retry", Msg::AllowRetry, WARN, AMBER))
+                .into()
+        } else if self.remote_draft() {
+            if !self.can_send_remote() {
+                line("alert", "Recheck the machine in Environments", AMBER).into()
+            } else if !self.files.is_empty() {
+                line("alert", "Remove the attachments to use this machine", AMBER).into()
+            } else {
+                line("shield", "Ask first on this machine", SOFT).into()
+            }
+        } else if !self.online {
+            line("alert", "Sending opens T3", AMBER).into()
+        } else {
+            return None;
+        })
+    }
+
     pub(super) fn compose(&self, new: bool) -> El<'_> {
         let busy = !new && self.row().is_some_and(|t| t.busy());
         let run = self.row().map_or("", |t| t.active_run.as_str());
@@ -60,21 +220,18 @@ impl App {
                 .remote
                 .as_ref()
                 .is_some_and(t3::RemoteOrigin::submitted);
-        let ready = !uncertain && (!busy || !run.is_empty()) && (!remote || self.can_send_remote());
+        let ready = !uncertain
+            && (!busy || !run.is_empty())
+            && (!remote || self.can_send_remote() && self.files.is_empty());
         let how = if busy {
             Delivery::Steer(run.into())
         } else {
             Delivery::Send
         };
         let send = Msg::Send(how.clone());
-        let title = if new {
-            "Start"
-        } else if busy {
-            "Steer"
-        } else {
-            "Send"
-        };
-        let available = ready && !self.waiting && !self.editor.text().trim().is_empty();
+        let available = ready && !self.waiting && self.gathering == 0 && !self.draft_is_empty();
+        let shelf = !self.files.is_empty() || self.gathering > 0;
+        let above = if shelf { SHELF } else { 0 };
         let input = text_editor(&self.editor)
             .id("composer")
             .on_action(Msg::Edit)
@@ -87,25 +244,36 @@ impl App {
             })
             .size(if new { 15 } else { 14 })
             .height(if new {
-                iced::Length::Fill
+                Fill
             } else {
-                iced::Length::Fixed(64.0)
+                iced::Length::from(BOX + above)
             })
             .wrapping(text::Wrapping::WordOrGlyph)
-            .padding([11, 12])
+            .padding(iced::Padding {
+                top: 12. + above as f32,
+                right: 14.,
+                bottom: CONTROLS as f32,
+                left: 14.,
+            })
             .key_binding(move |key| {
-                if matches!(key.status, text_editor::Status::Focused { .. })
-                    && key.key == keyboard::Key::Named(Named::Enter)
-                    && !key.modifiers.shift()
-                {
-                    ready.then(|| text_editor::Binding::Custom(Msg::Send(how.clone())))
-                } else {
-                    text_editor::Binding::from_key_press(key)
+                if !matches!(key.status, text_editor::Status::Focused { .. }) {
+                    return None;
                 }
+                if key.key == keyboard::Key::Named(Named::Enter) && !key.modifiers.shift() {
+                    return ready.then(|| text_editor::Binding::Custom(Msg::Send(how.clone())));
+                }
+                if key.modifiers.command()
+                    && !key.modifiers.alt()
+                    && key.key.to_latin(key.physical_key) == Some('v')
+                    && clipboard::has_attachment()
+                {
+                    return Some(text_editor::Binding::Custom(Msg::Paste));
+                }
+                text_editor::Binding::from_key_press(key)
             })
             .style(|_, status| text_editor::Style {
                 background: iced::color!(0x1b1c25).into(),
-                border: Border::default().rounded(11).width(1).color(
+                border: Border::default().rounded(16).width(1).color(
                     if matches!(status, text_editor::Status::Focused { .. }) {
                         iced::color!(0x8676b5)
                     } else {
@@ -116,79 +284,102 @@ impl App {
                 placeholder: MUTED,
                 selection: iced::color!(0x5f5088),
             });
-        let mut bar = Row::new().spacing(6).align_y(Center);
-        if !self.progress.is_empty() {
-            bar = bar.push(label(&self.progress, 12, LILAC))
-        } else if uncertain {
-            bar = bar
-                .push(label("Check T3 for this thread first", 12, AMBER))
-                .push(chip("Allow retry", Msg::AllowRetry, WARN, AMBER));
-        } else if remote {
-            bar = if ready {
-                bar.push(icon("shield", 14, SOFT)).push(label(
-                    "Ask first on this machine",
-                    12,
-                    SOFT,
-                ))
+
+        let mut bar = Row::new().spacing(4).align_y(Center);
+        if let Some(stage) = self.dictation() {
+            bar = bar.push(self.dictation_bar(stage));
+        } else {
+            let blocked = self.attachments_blocked();
+            bar = bar.push(hint(
+                glyph(
+                    "clip",
+                    if blocked.is_some() { MUTED } else { SOFT },
+                    blocked.is_none().then_some(Msg::Attach),
+                ),
+                blocked.unwrap_or("Attach files, or paste them"),
+                tooltip::Position::Top,
+            ));
+            if !self.progress.is_empty() {
+                bar = bar.push(label(&self.progress, 12, LILAC)).push(space());
             } else {
-                bar.push(label("Recheck the machine in Environments", 12, AMBER))
+                if busy && !ready {
+                    bar = bar.push(label("Waiting for the active turn…", 12, SOFT));
+                }
+                if let Some(d) = &self.detail
+                    && !new
+                    && d.queued != 0
+                {
+                    bar = bar.push(label(format!("{} queued", d.queued), 11, SOFT));
+                }
+                bar = bar.push(if new {
+                    self.model_button()
+                } else if ready && self.online {
+                    self.row()
+                        .map_or_else(|| space().into(), |t| self.thread_model_button(t))
+                } else {
+                    space().into()
+                });
             }
-        } else if !self.online {
-            bar = bar.push(label("Sending opens T3", 12, AMBER))
-        } else if new {
-            bar = bar.push(label("Shift + Enter for a new line", 12, MUTED))
-        } else if busy {
-            if !ready {
-                bar = bar.push(label("Waiting for the active turn…", 12, SOFT))
-            } else if self.row().is_some_and(|t| !t.child) {
-                bar = bar.push(action(
-                    "stop",
-                    "Stop",
-                    Msg::Manage(Organize::Stop(run.into())),
-                    ERROR,
-                    RED,
+            let blocked = self.voice_blocked();
+            bar = bar.push(hint(
+                glyph(
+                    "mic",
+                    if blocked.is_some() { MUTED } else { SOFT },
+                    blocked.is_none().then_some(Msg::Dictate),
+                ),
+                blocked.unwrap_or("Dictate"),
+                tooltip::Position::Top,
+            ));
+            if busy && ready {
+                if self.row().is_some_and(|t| !t.child) {
+                    bar = bar.push(hint(
+                        glyph(
+                            "stop",
+                            RED,
+                            (!self.waiting).then(|| Msg::Manage(Organize::Stop(run.into()))),
+                        ),
+                        "Stop this turn",
+                        tooltip::Position::Top,
+                    ));
+                }
+                bar = bar.push(hint(
+                    glyph(
+                        "queue",
+                        if available { INK } else { MUTED },
+                        available.then_some(Msg::Send(Delivery::Queue(run.into()))),
+                    ),
+                    "Queue for after this turn",
+                    tooltip::Position::Top,
                 ));
             }
-            if let Some(d) = &self.detail
-                && d.queued != 0
-            {
-                bar = bar.push(label(format!("{} queued", d.queued), 11, SOFT))
-            }
+            bar = bar.push(Space::new().width(2)).push(hint(
+                round("send", available, send, LILAC, DARK),
+                if new {
+                    "Start · Enter"
+                } else if busy {
+                    "Steer this turn · Enter"
+                } else {
+                    "Send · Enter"
+                },
+                tooltip::Position::Top,
+            ));
         }
-        if !new
-            && ready
-            && self.progress.is_empty()
-            && self.online
-            && let Some(t) = self.row()
-        {
-            bar = bar.push(self.thread_model_button(t));
-        } else {
-            bar = bar.push(space());
+        let mut layers = iced::widget::stack![
+            input,
+            container(bar)
+                .padding(iced::Padding {
+                    top: 0.,
+                    right: 7.,
+                    bottom: 7.,
+                    left: 7.
+                })
+                .align_bottom(Fill)
+        ];
+        if shelf {
+            layers = layers.push(container(self.shelf()).padding([8, 9]));
         }
-        if busy && ready {
-            bar = bar.push(
-                btn(
-                    row![icon("queue", 14, SOFT), strong("Queue", 12, SOFT)]
-                        .spacing(5)
-                        .align_y(Center),
-                    available.then_some(Msg::Send(Delivery::Queue(run.into()))),
-                    PLATE,
-                )
-                .padding([8, 11]),
-            )
-        }
-        let color = if available { DARK } else { MUTED };
-        bar = bar.push(
-            btn(
-                row![strong(title, 13, color), icon("send", 15, color)]
-                    .spacing(7)
-                    .align_y(Center),
-                available.then_some(send),
-                if available { LILAC } else { LINE },
-            )
-            .padding([8, 14]),
-        );
-        column![input, bar].spacing(9).into()
+        let notice = self.notice_line(uncertain).filter(|_| new);
+        column![slot(notice), layers].into()
     }
     fn project_picker(&self) -> El<'_> {
         let mut top = column![
@@ -265,47 +456,42 @@ impl App {
             destination("Project", project_mark, project, Picker::Project)
         ]
         .spacing(8);
-        let mut controls = row![self.model_button()].spacing(8).align_y(Center);
-        if self.launch.project.is_some() {
-            controls = controls.push(action(
-                if self.launch.worktree {
-                    "check"
-                } else {
-                    "branch"
-                },
-                "Worktree",
-                Msg::Worktree,
-                if self.launch.worktree {
-                    TINT
-                } else {
-                    TRANSPARENT
-                },
-                if self.launch.worktree { LILAC } else { SOFT },
-            ))
-        }
-        let mut body = column![head, destinations, controls]
-            .spacing(10)
-            .height(Fill);
+        let mut extra = None;
         let unrestricted = self.launch.mode == t3::PermissionMode::FullAccess;
-        if self.launch.worktree || unrestricted {
-            let mut extra = Row::new().spacing(8).align_y(Center);
+        if self.launch.project.is_some() || unrestricted {
+            let mut options = Row::new().spacing(8).height(32).align_y(Center);
+            if self.launch.project.is_some() {
+                let (mark, bg, fg) = if self.launch.worktree {
+                    ("check", TINT, LILAC)
+                } else {
+                    ("branch", TRANSPARENT, SOFT)
+                };
+                options = options.push(action(mark, "Worktree", Msg::Worktree, bg, fg));
+            }
             if self.launch.worktree {
-                extra = extra.push(label("Base", 12, MUTED)).push(
+                options = options.push(label("Base", 12, MUTED)).push(
                     field("HEAD", &self.launch.base_ref)
-                        .width(130)
+                        .width(120)
                         .on_input(Msg::BaseRef),
                 );
             }
             if unrestricted {
-                extra = extra.push(icon("shield", 14, AMBER)).push(label(
+                options = options.push(icon("shield", 14, AMBER)).push(label(
                     "Unrestricted actions",
                     12,
                     AMBER,
                 ));
             }
-            body = body.push(extra);
+            extra = Some(options.into());
         }
-        let body = body.push(self.compose(true));
+        let body = column![
+            head,
+            Space::new().height(10),
+            destinations,
+            Space::new().height(10),
+            slot(extra),
+            self.compose(true)
+        ];
         container(body)
             .padding([14, 17])
             .width(Fill)

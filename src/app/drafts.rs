@@ -1,24 +1,47 @@
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum DraftKey {
+pub enum DraftKey {
     New(String, Option<String>),
     Thread(String),
 }
 
 pub(super) struct PendingSend {
     pub key: DraftKey,
-    pub body: String,
+    pub body: t3::Prompt,
     pub remote: bool,
     pub reply_effort: Option<t3::EffortChoice>,
 }
 
+#[derive(Default)]
 pub(super) struct SavedDraft {
-    editor: text_editor::Content,
+    pub editor: text_editor::Content,
+    pub files: t3::Attachments,
     options: Option<(t3::Launch, bool)>,
 }
 
+impl SavedDraft {
+    fn holds(&self, sent: &t3::Prompt) -> bool {
+        self.editor.text() == sent.text && self.files == sent.files
+    }
+}
+
 impl App {
+    /// Work that began in the first Scratch while T3 was closed belongs to the
+    /// connected one.
+    pub(super) fn current_key(&self, key: DraftKey) -> DraftKey {
+        match key {
+            DraftKey::New(env, None) if env.is_empty() => {
+                DraftKey::New(self.catalog.environment.id.clone(), None)
+            }
+            key => key,
+        }
+    }
+
+    pub fn draft_is_empty(&self) -> bool {
+        self.editor.text().trim().is_empty() && self.files.is_empty()
+    }
+
     pub(super) fn draft_key(&self) -> DraftKey {
         if let Some(id) = &self.reply {
             return DraftKey::Thread(id.clone());
@@ -46,19 +69,27 @@ impl App {
 
     fn park_editor(&mut self) {
         let editor = std::mem::take(&mut self.editor);
-        if !editor.text().is_empty() {
+        let files = std::mem::take(&mut self.files);
+        if !editor.text().is_empty() || !files.is_empty() {
             let options = self
                 .reply
                 .is_none()
                 .then(|| (self.launch.clone(), self.explicit_model));
-            self.drafts
-                .insert(self.draft_key(), SavedDraft { editor, options });
+            self.drafts.insert(
+                self.draft_key(),
+                SavedDraft {
+                    editor,
+                    files,
+                    options,
+                },
+            );
         }
     }
 
     fn restore_editor(&mut self) {
         if let Some(saved) = self.drafts.remove(&self.draft_key()) {
             self.editor = saved.editor;
+            self.files = saved.files;
             if let Some((launch, explicit)) = saved.options {
                 self.launch = launch;
                 if let Some(saved) = self.launch.deferred_model.take() {
@@ -113,6 +144,8 @@ impl App {
             self.park_editor();
             self.launch = t3::Launch::default();
             self.explicit_model = false;
+        } else {
+            self.move_dictation(&self.draft_key(), &target);
         }
         if self.launch.remote.is_some() != remote.is_some()
             || !self.launch.environment.is_empty() && self.launch.environment != env
@@ -171,8 +204,9 @@ impl App {
             self.reply_efforts.remove(id);
         }
         if key == self.draft_key() {
-            if self.editor.text() == body {
+            if self.editor.text() == body.text && self.files == body.files {
                 self.editor = text_editor::Content::new();
+                self.files.clear();
                 return true;
             }
             if self.reply.is_none()
@@ -181,11 +215,7 @@ impl App {
                 // A confirmed launch may have finished while the user typed a new prompt.
                 self.launch.remote = Some(t3::RemoteOrigin::new(&origin.host));
             }
-        } else if self
-            .drafts
-            .get(&key)
-            .is_some_and(|d| d.editor.text() == body)
-        {
+        } else if self.drafts.get(&key).is_some_and(|d| d.holds(&body)) {
             self.drafts.remove(&key);
         } else if let Some((launch, _)) = self.drafts.get_mut(&key).and_then(|d| d.options.as_mut())
             && let Some(origin) = &launch.remote

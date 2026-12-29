@@ -203,7 +203,19 @@ impl App {
             footer = footer.push(label(time.to_string(), 11, MUTED));
         }
         if m.who == "user" {
-            let bubble = fill(body, iced::color!(0x23202f), 12).padding([9, 13]);
+            let mut content = Column::new().spacing(7);
+            if !m.text.trim().is_empty() {
+                content = content.push(body);
+            }
+            for (name, picture) in &m.files {
+                let mark = if *picture { "image" } else { "clip" };
+                content = content.push(
+                    row![icon(mark, 14, LILAC), label(name, 12, SOFT)]
+                        .spacing(6)
+                        .align_y(Center),
+                );
+            }
+            let bubble = fill(content, iced::color!(0x23202f), 12).padding([9, 13]);
             return column![bubble, footer.push(copy())]
                 .align_x(iced::Right)
                 .width(Fill)

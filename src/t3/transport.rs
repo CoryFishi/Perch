@@ -192,10 +192,51 @@ fn is_shell_event(event: &Value) -> bool {
     event["kind"] != "snapshot" || event.get("resolvedRepositoryIdentityRoots").is_none()
 }
 
-pub struct Link {
+/// T3's HTTP address, for requests that must not hold up the worker.
+#[derive(Clone)]
+pub(super) struct Local {
     origin: String,
     bearer: String,
     http: ureq::Agent,
+}
+impl Local {
+    pub fn get(&self, path: &str, patience: Duration) -> Result<(u16, Value)> {
+        let request = self
+            .http
+            .get(format!("{}{path}", self.origin))
+            .header("Authorization", &self.bearer)
+            .config()
+            .timeout_global(Some(patience))
+            .http_status_as_error(false)
+            .build();
+        Self::answer(request.call())
+    }
+    pub fn post(&self, path: &str, body: &[u8], patience: Duration) -> Result<(u16, Value)> {
+        let request = self
+            .http
+            .post(format!("{}{path}", self.origin))
+            .header("Authorization", &self.bearer)
+            .header("Content-Type", "application/octet-stream")
+            .config()
+            .timeout_global(Some(patience))
+            .http_status_as_error(false)
+            .build();
+        Self::answer(request.send(body))
+    }
+    fn answer(
+        reply: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<(u16, Value)> {
+        let mut reply = reply.map_err(|e| match e {
+            ureq::Error::Timeout(_) => anyhow::anyhow!("T3 took too long to answer."),
+            _ => anyhow::anyhow!("T3 could not be reached."),
+        })?;
+        let value = reply.body_mut().read_json().unwrap_or_default();
+        Ok((reply.status().as_u16(), value))
+    }
+}
+
+pub struct Link {
+    local: Local,
     socket: WebSocket<TcpStream>,
     serial: u64,
     subscription: String,
@@ -233,9 +274,11 @@ impl Link {
             .build();
         let now = Instant::now();
         Ok(Self {
-            origin: format!("http://{addr}"),
-            bearer,
-            http: config.into(),
+            local: Local {
+                origin: format!("http://{addr}"),
+                bearer,
+                http: config.into(),
+            },
             socket,
             serial: 0,
             subscription: String::new(),
@@ -249,11 +292,32 @@ impl Link {
             artwork: None,
         })
     }
+    pub(super) fn local(&self) -> Local {
+        self.local.clone()
+    }
+    /// Hands T3 the bytes and returns the reference a message carries.
+    pub(super) fn upload(&mut self, file: &super::Attachment) -> Result<Value> {
+        let bytes = file.read().map_err(anyhow::Error::msg)?;
+        let mut item = file.describe(&bytes);
+        let grant = self.call("attachments.createUploadUrl", item.clone())?;
+        let path = super::text(&grant["relativeUrl"]);
+        ensure!(
+            path.starts_with("/api/attachments/upload/") && grant["attachmentId"].is_string(),
+            "This version of T3 takes attachments in a different way."
+        );
+        let (code, _) = self.local.post(path, &bytes, Duration::from_secs(60))?;
+        // The socket was not read during the upload.
+        self.last_packet = Instant::now();
+        ensure!(code == 204, "T3 did not accept {}.", file.name);
+        item["id"] = grant["attachmentId"].clone();
+        Ok(item)
+    }
     pub(super) fn get(&self, path: &str) -> Result<Value> {
         let mut r = self
+            .local
             .http
-            .get(format!("{}{}", self.origin, path))
-            .header("Authorization", &self.bearer)
+            .get(format!("{}{}", self.local.origin, path))
+            .header("Authorization", &self.local.bearer)
             .header("x-t3-orchestration-protocol", "2")
             .call()
             .map_err(|e| match e {

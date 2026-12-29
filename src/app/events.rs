@@ -297,6 +297,8 @@ impl App {
                     self.patch_error = error;
                 }
             }
+            Event::VoiceReady(result) => self.voice_ready(result),
+            Event::Transcript(id, result) => return self.transcribed(id, result),
             Event::Failed(e) => {
                 self.waiting = false;
                 self.sending = None;
@@ -354,7 +356,7 @@ impl App {
         );
         let mut task = Task::none();
         match msg {
-            Msg::Attached(id, handle) => task = self.attach(id, handle),
+            Msg::Ready(id, handle) => task = self.attach(id, handle),
             Msg::Display(d) => {
                 // An open panel stays put while the mouse visits another monitor.
                 let here = |s: window::Display| (s.x, s.y) == (d.x, d.y);
@@ -366,6 +368,8 @@ impl App {
             Msg::Native(event) => task = self.native(event),
             Msg::Blur
                 if self.capture.is_none()
+                    && !self.choosing
+                    && !self.recording()
                     && !self.surface.focused()
                     && self.panel != Panel::Compact =>
             {
@@ -374,6 +378,10 @@ impl App {
             }
             Msg::Blur => {}
             Msg::Close => self.goto(Panel::Compact),
+            Msg::Back if self.recording() => {
+                self.drop_dictation();
+                task = Self::focus_editor()
+            }
             Msg::Back if self.remote.is_some() => {
                 self.remote = None;
                 self.project_query.clear();
@@ -543,15 +551,33 @@ impl App {
             }
             Msg::Edit(action) => {
                 self.editor.perform(action);
-                if self.panel == Panel::Scratch
-                    && self.launch.environment.is_empty()
-                    && !self.editor.text().is_empty()
-                {
-                    self.launch
-                        .environment
-                        .clone_from(&self.catalog.environment.id);
+                self.claim_environment();
+            }
+            Msg::Attach => task = self.attach_files(),
+            Msg::Paste => task = self.paste_files(),
+            Msg::Attached(key, files, problem) => {
+                task = self.add_files(key, files, problem);
+                self.claim_environment();
+            }
+            Msg::Detach(i) => {
+                if i < self.files.len() {
+                    self.files.remove(i);
+                    self.error.clear();
+                    task = Self::focus_editor()
                 }
             }
+            Msg::Dictate => task = self.dictate(),
+            Msg::Heard(id, update) => self.heard(id, update),
+            Msg::FinishDictation => {
+                self.finish_dictation();
+                task = Self::focus_editor()
+            }
+            Msg::DropDictation => {
+                self.drop_dictation();
+                self.error.clear();
+                task = Self::focus_editor()
+            }
+            Msg::RetryDictation => self.retry_dictation(),
             Msg::AllowRetry => {
                 if !self.waiting
                     && self.remote_draft()
@@ -868,6 +894,10 @@ impl App {
                 }
                 task = iced::exit()
             }
+        }
+        // Nobody should be recorded without seeing it.
+        if self.recording() && (!self.composing() || self.dictation().is_none()) {
+            self.finish_dictation();
         }
         if return_focus && self.panel == Panel::Compact {
             self.surface.restore_focus();

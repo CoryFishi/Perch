@@ -24,6 +24,9 @@ pub enum Event {
     Complete(Outcome),
     Failed(String),
     PatchError(String, u64, String),
+    /// Whether dictation can work, found while the user is already speaking.
+    VoiceReady(Result<(), String>),
+    Transcript(u64, Result<String, String>),
 }
 fn launches(a: &Action) -> bool {
     matches!(a, Action::Open(_) | Action::Start(_) | Action::Message(..))
@@ -276,6 +279,22 @@ pub fn inventory() -> Result<(usize, usize, usize, usize, usize)> {
     ))
 }
 
+/// Speech can take a minute, so it never holds up the worker.
+fn speech(local: Option<transport::Local>, base: &Path, tx: &Sender<Event>, job: Action) {
+    let (base, tx) = (base.to_path_buf(), tx.clone());
+    std::thread::spawn(move || {
+        let local = local.ok_or_else(|| anyhow::anyhow!("Open T3 to dictate."));
+        let failed = |e: anyhow::Error| e.to_string();
+        let _ = tx.send(match job {
+            Action::Transcribe(id, pcm) => {
+                let text = local.and_then(|l| voice::transcribe(&l, &base, &pcm));
+                Event::Transcript(id, text.map_err(failed))
+            }
+            _ => Event::VoiceReady(local.and_then(|l| voice::prepare(&l)).map_err(failed)),
+        });
+    });
+}
+
 pub fn spawn() -> (Sender<Action>, Receiver<Event>) {
     let (tx, rx) = mpsc::channel();
     let (events, out) = mpsc::channel();
@@ -334,6 +353,10 @@ pub(super) fn run(
                 server.cfg = cfg;
                 let _ = tx.send(Event::Online(server.cfg.clone()));
             }
+            continue;
+        }
+        if let Some(job @ (Action::PrepareVoice | Action::Transcribe(..))) = action {
+            speech(session.as_ref().map(|s| s.link.local()), &base, &tx, job);
             continue;
         }
         if matches!(action, Some(Action::Hide)) {

@@ -2,6 +2,15 @@
 
 Tested locally on December 29, 2026 with Windows 11 x64 build 26300 and T3 Code Nightly 0.1.19-nightly.20261228.6952. The original build used Rust 1.100.1 (MSVC).
 
+## One text box with attachments and dictation
+
+The debug build passed its unit tests, the isolated T3 tests and all eight Windows tests on December 29, 2026.
+
+- An isolated Nightly server took a picture and a text file on a new thread and on a follow-up, both without any text. The offline provider received both files each time.
+- On an inactive desktop, a test clicked the paperclip, chose a file in the Windows picker and sent it. The [draft](screens/attached.png) stayed open behind the picker.
+- The T3 on this PC transcribed a sentence spoken by a Windows voice with its local model. No microphone was opened, so [recording](screens/dictating.png) from a real one was not tested. Pasting from the clipboard was tested only below the user interface.
+- Typing before T3 finished connecting used to stop when a notice above the text box disappeared. A test now checks that the text box keeps the keyboard through each change around it.
+
 ## Starting threads on linked machines
 
 The local build passed 144 tests on December 29, 2026. These included 90 library tests, 48 app tests and six Windows tests of the packaged executable. Formatting and Clippy with warnings denied passed.

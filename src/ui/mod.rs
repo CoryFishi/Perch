@@ -141,39 +141,42 @@ fn btn<'a>(body: impl Into<El<'a>>, msg: Option<Msg>, bg: Color) -> Button<'a, M
     button(body)
         .on_press_maybe(msg)
         .padding([6, 9])
-        .style(move |_, status| {
-            let hovered = if bg == TRANSPARENT {
-                PLATE
-            } else {
-                Color {
-                    r: (bg.r + 0.059).min(1.),
-                    g: (bg.g + 0.059).min(1.),
-                    b: (bg.b + 0.059).min(1.),
-                    ..bg
-                }
-            };
-            let base = match status {
-                button::Status::Hovered => hovered,
-                button::Status::Pressed => {
-                    if bg == LILAC || bg == AMBER {
-                        Color::WHITE
-                    } else {
-                        TINT
-                    }
-                }
-                button::Status::Disabled => Color {
-                    a: bg.a * 0.58,
-                    ..bg
-                },
-                _ => bg,
-            };
-            button::Style {
-                background: Some(base.into()),
-                text_color: INK,
-                border: Border::default().rounded(8),
-                ..Default::default()
+        .style(btn_style(bg))
+}
+fn btn_style(bg: Color) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = if bg == TRANSPARENT {
+            PLATE
+        } else {
+            Color {
+                r: (bg.r + 0.059).min(1.),
+                g: (bg.g + 0.059).min(1.),
+                b: (bg.b + 0.059).min(1.),
+                ..bg
             }
-        })
+        };
+        let base = match status {
+            button::Status::Hovered => hovered,
+            button::Status::Pressed => {
+                if bg == LILAC || bg == AMBER {
+                    Color::WHITE
+                } else {
+                    TINT
+                }
+            }
+            button::Status::Disabled => Color {
+                a: bg.a * 0.58,
+                ..bg
+            },
+            _ => bg,
+        };
+        button::Style {
+            background: Some(base.into()),
+            text_color: INK,
+            border: Border::default().rounded(8),
+            ..Default::default()
+        }
+    }
 }
 fn glyph(name: &str, c: Color, msg: Option<Msg>) -> El<'static> {
     btn(container(icon(name, 17, c)).center(30), msg, TRANSPARENT)

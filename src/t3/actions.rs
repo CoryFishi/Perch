@@ -1,6 +1,6 @@
 use super::{
-    Catalog, EffortChoice, ModelPreference, Request, Response, Sidebar, Thread, array, text,
-    transport::Link,
+    Attachment, Attachments, Catalog, EffortChoice, ModelPreference, Prompt, Request, Response,
+    Sidebar, Thread, array, text, transport::Link,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -20,6 +20,7 @@ pub enum PermissionMode {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Launch {
     pub text: String,
+    pub files: Attachments,
     pub environment: String,
     pub remote: Option<super::RemoteOrigin>,
     pub project: Option<String>,
@@ -32,6 +33,9 @@ pub struct Launch {
 }
 impl Launch {
     pub(super) fn title(&self) -> String {
+        if self.text.trim().is_empty() {
+            return self.files.first().map_or("", |f| &f.name).into();
+        }
         self.text
             .split_whitespace()
             .take(15)
@@ -101,7 +105,7 @@ pub enum Organize {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Start(Launch),
-    Message(String, Delivery, String, Option<EffortChoice>),
+    Message(String, Delivery, Prompt, Option<EffortChoice>),
     Manage(String, Organize),
     Reply(Box<Request>, Response),
     Diff(String, u64),
@@ -115,6 +119,8 @@ pub enum Action {
     RefreshProjects,
     RefreshModels,
     RefreshEnvironments,
+    PrepareVoice,
+    Transcribe(u64, std::sync::Arc<Vec<u8>>),
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
@@ -130,8 +136,8 @@ pub enum Outcome {
 pub(crate) fn uid() -> String {
     Uuid::new_v4().to_string()
 }
-fn build_message(row: &Thread, delivery: Delivery, body: &str) -> Result<Value> {
-    ensure!(!body.trim().is_empty(), "Write a message first.");
+fn build_message(row: &Thread, delivery: Delivery, body: &Prompt) -> Result<Value> {
+    ensure!(!body.is_empty(), "Write a message first.");
     ensure!(row.can_message(), "Open the parent thread to continue.");
     let current = match &delivery {
         Delivery::Send => !row.busy(),
@@ -144,7 +150,7 @@ fn build_message(row: &Thread, delivery: Delivery, body: &str) -> Result<Value> 
         "The turn changed. Review your draft before sending again."
     );
     let mut packet = json!({"type":"message.dispatch","createdBy":"user","creationSource":"web",
-        "commandId":uid(),"threadId":row.id,"messageId":uid(),"text":body,"attachments":[],
+        "commandId":uid(),"threadId":row.id,"messageId":uid(),"text":body.text,"attachments":[],
         "dispatchMode":{"type":"start_immediately"}});
     match delivery {
         Delivery::Queue(_) => {
@@ -160,7 +166,10 @@ fn build_message(row: &Thread, delivery: Delivery, body: &str) -> Result<Value> 
     Ok(packet)
 }
 fn launch_body(req: &Launch, project: &str, catalog: &Catalog, id: &str) -> Result<Value> {
-    ensure!(!req.text.trim().is_empty(), "Write a prompt first.");
+    ensure!(
+        !req.text.trim().is_empty() || !req.files.is_empty(),
+        "Write a prompt first."
+    );
     let selection = req.model_selection(catalog)?;
     ensure!(
         selection["model"].is_string() && selection["instanceId"].is_string(),
@@ -227,6 +236,15 @@ fn manage(t: &Thread, action: Organize) -> Result<Value> {
     }
     Ok(packet)
 }
+/// Called once everything else about the message is known to be valid.
+fn upload(link: &mut Link, files: &[std::sync::Arc<Attachment>]) -> Result<Value> {
+    super::check_attachments(files).map_err(anyhow::Error::msg)?;
+    files
+        .iter()
+        .map(|file| link.upload(file))
+        .collect::<Result<Vec<_>>>()
+        .map(Value::from)
+}
 const DISPATCH: &str = "orchestration.dispatchCommand";
 pub(crate) fn perform(link: &mut Link, s: &Sidebar, cfg: &Catalog, a: &Action) -> Result<Outcome> {
     let get = |id: &str| {
@@ -256,7 +274,8 @@ pub(crate) fn perform(link: &mut Link, s: &Sidebar, cfg: &Catalog, a: &Action) -
                     .to_string()
             };
             let id = uid();
-            let body = launch_body(req, &project, cfg, &id)?;
+            let mut body = launch_body(req, &project, cfg, &id)?;
+            body["initialMessage"]["attachments"] = upload(link, &req.files)?;
             let used = ModelPreference::capture(cfg, &body["modelSelection"]);
             let result = link.call("orchestration.launchThread", body)?;
             ensure!(
@@ -288,6 +307,7 @@ pub(crate) fn perform(link: &mut Link, s: &Sidebar, cfg: &Catalog, a: &Action) -
                 selection = pick.apply(cfg, &selection)?;
                 packet["modelSelection"] = selection.clone();
             }
+            packet["attachments"] = upload(link, &body.files)?;
             link.call(DISPATCH, packet)?;
             let used = if matches!(how, Delivery::Steer(_)) {
                 None
@@ -367,7 +387,7 @@ mod tests {
             child: true,
             ..Default::default()
         };
-        assert!(build_message(&child, Delivery::Send, "go").is_err());
+        assert!(build_message(&child, Delivery::Send, &"go".into()).is_err());
         let guest = Thread {
             guest: true,
             ..Default::default()
@@ -386,8 +406,8 @@ mod tests {
                 &json!({"id":"task","creationSource":source,"lineage":{"relationshipToParent":"subagent","parentThreadId":"parent"}}),
             )
         };
-        assert!(build_message(&child("mcp"), Delivery::Send, "test this").is_ok());
-        assert!(build_message(&child("provider"), Delivery::Send, "test this").is_err())
+        assert!(build_message(&child("mcp"), Delivery::Send, &"test this".into()).is_ok());
+        assert!(build_message(&child("provider"), Delivery::Send, &"test this".into()).is_err())
     }
     #[test]
     fn t3_rejects_ambiguous_or_replaced_turns() {
@@ -396,15 +416,15 @@ mod tests {
             status: "starting".into(),
             ..Default::default()
         };
-        assert!(build_message(&t, Delivery::Steer(String::new()), "hi").is_err());
+        assert!(build_message(&t, Delivery::Steer(String::new()), &"hi".into()).is_err());
         t.active_run = "a".into();
-        assert!(build_message(&t, Delivery::Send, "late").is_err());
+        assert!(build_message(&t, Delivery::Send, &"late".into()).is_err());
         let stop = manage(&t, Organize::Stop("a".into())).unwrap();
         assert_eq!(stop["type"], "run.interrupt");
         assert_eq!(stop["runId"], "a");
         t.active_run = "b".into();
-        assert!(build_message(&t, Delivery::Steer("a".into()), "steer a").is_err());
-        assert!(build_message(&t, Delivery::Queue("a".into()), "after a").is_err());
+        assert!(build_message(&t, Delivery::Steer("a".into()), &"steer a".into()).is_err());
+        assert!(build_message(&t, Delivery::Queue("a".into()), &"after a".into()).is_err());
         assert!(manage(&t, Organize::Stop("a".into())).is_err());
     }
     #[test]
@@ -413,14 +433,14 @@ mod tests {
             id: "id".into(),
             ..Default::default()
         };
-        assert!(build_message(&t, Delivery::Steer("current".into()), "late").is_err());
+        assert!(build_message(&t, Delivery::Steer("current".into()), &"late".into()).is_err());
         t.active_run = "current".into();
-        let s = build_message(&t, Delivery::Steer("current".into()), "focus").unwrap();
+        let s = build_message(&t, Delivery::Steer("current".into()), &"focus".into()).unwrap();
         assert_eq!(s["deliveryIntent"], "steer");
-        let q = build_message(&t, Delivery::Queue("current".into()), "later").unwrap();
+        let q = build_message(&t, Delivery::Queue("current".into()), &"later".into()).unwrap();
         assert_eq!(q["dispatchMode"]["type"], "queue_after_active");
         assert_ne!(q["messageId"], s["messageId"]);
-        assert!(build_message(&t, Delivery::Send, "  ").is_err());
+        assert!(build_message(&t, Delivery::Send, &"  ".into()).is_err());
     }
     #[test]
     #[ignore = "mutates only an explicitly marked isolated profile, never sends a prompt"]

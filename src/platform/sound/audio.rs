@@ -1,4 +1,4 @@
-//! Core Audio is used only on the worker's MTA thread. No capture stream is opened.
+//! Core Audio is used only on the worker's MTA thread. `mic` opens the capture streams.
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;

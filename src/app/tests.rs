@@ -1619,3 +1619,209 @@ fn seek_is_sent_once_on_release_and_never_to_the_next_song() {
     assert!(rx.try_recv().is_err());
     assert_eq!(a.audio.track.as_ref().unwrap().position(0), 10_000);
 }
+
+fn picture(name: &str) -> Arc<t3::Attachment> {
+    // Enough of a PNG for its type to be recognized.
+    let start = b"\x89PNG\r\n\x1a\n".to_vec();
+    Arc::new(t3::Attachment::from_bytes(name, start).unwrap())
+}
+fn wired() -> (App, std::sync::mpsc::Receiver<t3::Action>) {
+    let mut a = test_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.t3 = Some(tx);
+    act(&mut a, Msg::Native(Native::Scratch));
+    (a, rx)
+}
+fn starts(rx: &std::sync::mpsc::Receiver<t3::Action>) -> Vec<t3::Launch> {
+    rx.try_iter()
+        .filter_map(|m| match m {
+            t3::Action::Start(launch) => Some(launch),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn attachments_belong_to_their_draft_and_leave_with_the_accepted_message() {
+    let (mut a, rx) = wired();
+    let (one, two) = (picture("one.png"), picture("two.png"));
+    let scratch = a.draft_key();
+    a.gathering = 1;
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    assert!(starts(&rx).is_empty(), "Sent before its files were read");
+    let both = vec![one.clone(), two.clone()];
+    act(&mut a, Msg::Attached(scratch.clone(), both, None));
+    let again = vec![one.clone()];
+    act(&mut a, Msg::Attached(scratch.clone(), again, None));
+    assert_eq!(a.files, [one.clone(), two.clone()]);
+    act(&mut a, Msg::Detach(0));
+    act(&mut a, Msg::Detach(9));
+    assert_eq!(a.files, std::slice::from_ref(&two));
+
+    // A thread has its own draft. Files read for Scratch still go there.
+    act(&mut a, Msg::Open("a".into()));
+    assert!(a.files.is_empty());
+    act(&mut a, Msg::Attached(scratch, vec![one.clone()], None));
+    assert!(a.files.is_empty());
+    act(&mut a, Msg::Native(Native::Scratch));
+    assert_eq!(a.files, [two.clone(), one.clone()]);
+
+    // Files alone are a message. They stay until T3 has them.
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    let sent = starts(&rx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].files, [two.clone(), one.clone()]);
+    act(&mut a, Msg::T3(t3::Event::Failed("T3 is busy".into())));
+    assert_eq!(a.files.len(), 2);
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    assert_eq!(starts(&rx).len(), 1);
+    let done = t3::Outcome::Started("new".into(), None);
+    act(&mut a, Msg::T3(t3::Event::Complete(done)));
+    act(&mut a, Msg::Native(Native::Scratch));
+    assert!(a.files.is_empty());
+}
+
+#[test]
+fn attachments_are_never_dropped_silently_on_another_machine() {
+    let (mut a, rx) = paired_app();
+    act(&mut a, Msg::Native(Native::Scratch));
+    a.files = vec![picture("one.png")];
+    write(&mut a, "Look at this");
+    a.choose_destination(Some("away".into()), None, true);
+    assert!(a.remote_draft());
+    assert_eq!(a.files.len(), 1);
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    assert!(a.error.contains("attachments"));
+    act(&mut a, Msg::Attach);
+    act(&mut a, Msg::Paste);
+    assert_eq!(a.gathering, 0);
+    assert!(rx.try_iter().all(|m| !matches!(m, t3::Action::Start(_))));
+}
+
+#[test]
+fn dictated_words_go_to_the_draft_they_were_spoken_for() {
+    use voice::Stage;
+    let (mut a, rx) = wired();
+    let spoken = |rx: &std::sync::mpsc::Receiver<t3::Action>| {
+        rx.try_iter()
+            .filter_map(|m| match m {
+                t3::Action::Transcribe(id, _) => Some(id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let said = |id, text: &str| Msg::T3(t3::Event::Transcript(id, Ok(text.into())));
+
+    // Discarding sends nothing anywhere and leaves the panel open.
+    act(&mut a, Msg::Dictate);
+    assert!(a.recording());
+    act(&mut a, Msg::Back);
+    assert!(!a.recording());
+    assert_eq!(a.panel, Panel::Scratch);
+    assert!(spoken(&rx).is_empty());
+
+    // Send ends the recording first, so the words aren't left out.
+    write(&mut a, "");
+    act(&mut a, Msg::Dictate);
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    let ids = spoken(&rx);
+    assert_eq!(ids.len(), 1);
+    act(&mut a, said(ids[0], "First thought."));
+    assert_eq!(a.editor.text(), "First thought.");
+    act(&mut a, said(ids[0], "First thought."));
+    assert_eq!(a.editor.text(), "First thought.");
+
+    // Leaving finishes the recording and its words wait in that draft.
+    act(&mut a, Msg::Dictate);
+    act(&mut a, Msg::Open("a".into()));
+    let ids = spoken(&rx);
+    assert_eq!(ids.len(), 1);
+    assert!(a.dictation().is_none(), "Shown on another thread's draft");
+    act(&mut a, said(ids[0], "Second."));
+    assert!(a.editor.text().is_empty());
+    act(&mut a, Msg::Native(Native::Scratch));
+    assert_eq!(a.editor.text().matches("Second.").count(), 1);
+
+    // A failure keeps the audio. An answer to the first attempt is ignored.
+    act(&mut a, Msg::Dictate);
+    act(&mut a, Msg::FinishDictation);
+    let first = spoken(&rx)[0];
+    let failed = t3::Event::Transcript(first, Err("T3 is busy".into()));
+    act(&mut a, Msg::T3(failed));
+    assert!(matches!(a.dictation(), Some(Stage::Failed(_))));
+    assert_eq!(a.error, "T3 is busy");
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    act(&mut a, Msg::RetryDictation);
+    let second = spoken(&rx)[0];
+    assert_ne!(first, second);
+    act(&mut a, said(first, "Late."));
+    assert!(!a.editor.text().contains("Late."));
+    act(&mut a, said(second, "Third."));
+    assert!(a.editor.text().contains("Third."));
+    assert!(a.dictation().is_none());
+}
+
+#[test]
+fn composer_controls_sit_inside_the_box_and_respond_to_clicks() {
+    let mut a = App::empty(Settings::default(), true);
+    let (tx, _rx) = iced::futures::channel::mpsc::unbounded();
+    crate::demo::setup(&mut a, "attached", tx);
+    let hit = |a: &App, x, y| click_messages(a, x, y).pop();
+    assert!(matches!(hit(&a, 38, 569), Some(Msg::Attach)));
+    assert!(matches!(hit(&a, 300, 569), Some(Msg::Picker(_))));
+    assert!(matches!(hit(&a, 420, 569), Some(Msg::Dictate)));
+    assert!(matches!(hit(&a, 462, 569), Some(Msg::Send(_))));
+    assert!(matches!(hit(&a, 140, 460), Some(Msg::Detach(0))));
+    assert!(matches!(hit(&a, 293, 460), Some(Msg::Detach(1))));
+    act(&mut a, Msg::Dictate);
+    assert!(matches!(hit(&a, 38, 569), Some(Msg::DropDictation)));
+    assert!(matches!(hit(&a, 462, 569), Some(Msg::FinishDictation)));
+}
+
+#[test]
+fn the_text_box_keeps_the_keyboard_when_things_around_it_change() {
+    use iced::advanced::{
+        Layout, layout,
+        widget::{Id, Operation, Tree, operation},
+    };
+    use iced::{Font, Pixels, Renderer, Size};
+    let mut a = project_app();
+    act(&mut a, Msg::NewIn("p".into()));
+    a.online = false;
+    let renderer = Renderer::new(Font::with_name("Segoe UI"), Pixels(16.));
+    let mut tree = Tree::empty();
+    let mut run = |a: &App, action: &mut dyn Operation| {
+        let (w, h) = a.dimensions();
+        let size = Size::new(w as f32, h as f32);
+        let mut view = a.view();
+        tree.diff(view.as_widget());
+        let limits = layout::Limits::new(size, size);
+        let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        view.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, action);
+    };
+    run(
+        &a,
+        &mut operation::black_box(&mut operation::focusable::focus::<()>(Id::new("composer"))),
+    );
+    type Step = (&'static str, fn(&mut App));
+    let steps: [Step; 6] = [
+        ("connecting", |a| a.online = true),
+        ("a worktree", |a| act(a, Msg::Worktree)),
+        ("full access", |a| {
+            a.launch.mode = t3::PermissionMode::FullAccess
+        }),
+        ("an attachment", |a| a.files.push(picture("one.png"))),
+        ("a recording", |a| act(a, Msg::Dictate)),
+        ("disconnecting", |a| a.online = false),
+    ];
+    for (what, step) in steps {
+        step(&mut a);
+        let mut find = operation::focusable::find_focused();
+        run(&a, &mut operation::black_box(&mut find));
+        let operation::Outcome::Some(id) = find.finish() else {
+            panic!("Lost the keyboard after {what}");
+        };
+        assert_eq!(id, Id::new("composer"), "{what}");
+    }
+}

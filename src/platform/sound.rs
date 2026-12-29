@@ -192,10 +192,10 @@ pub fn spawn() -> (Sender<Command>, Receiver<Snapshot>) {
 }
 
 // Apartment teardown must happen on the initializing thread.
-struct Apartment(std::marker::PhantomData<*const ()>);
+pub(super) struct Apartment(std::marker::PhantomData<*const ()>);
 
 impl Apartment {
-    fn init() -> Option<Self> {
+    pub(super) fn init() -> Option<Self> {
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok()?;
         Some(Self(std::marker::PhantomData))
     }

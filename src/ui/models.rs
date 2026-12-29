@@ -116,12 +116,54 @@ impl App {
         container(identity).clip(true).width(Fill).into()
     }
 
+    /// A quiet button in the composer. The account is in its tooltip.
+    fn model_chip(
+        &self,
+        provider: &str,
+        name: &str,
+        account: &str,
+        help: Option<&str>,
+    ) -> El<'static> {
+        let profile = self.model_catalog().profile(provider);
+        let missing = profile.is_none() && !provider.is_empty();
+        let mark = profile.map_or_else(|| icon("bolt", 15, LILAC), profile_badge);
+        let color = if missing { AMBER } else { INK };
+        let mut content = row![mark, line(short(name, 26), 13, color).font(HEAVY)]
+            .spacing(7)
+            .align_y(Center);
+        if let Some(state) = self.effort_state() {
+            content = content.push(line(short(state.label(), 12), 13, SOFT));
+        }
+        let account = profile.map_or(account, |p| p.name.as_str());
+        let Some(help) = help else {
+            return container(hint(
+                container(content).padding([6, 8]),
+                account,
+                tooltip::Position::Top,
+            ))
+            .align_right(Fill)
+            .into();
+        };
+        let button = btn(
+            content.push(icon("chevron", 12, MUTED)),
+            Some(Msg::Picker(Some(Picker::Model))),
+            TRANSPARENT,
+        )
+        .padding([6, 8]);
+        container(hint(
+            button,
+            &format!("{account} · {help}"),
+            tooltip::Position::Top,
+        ))
+        .align_right(Fill)
+        .clip(true)
+        .into()
+    }
+
     pub(super) fn model_button(&self) -> El<'static> {
         let selection = self.selection();
         let id = t3::text(&selection["instanceId"]);
         let slug = t3::text(&selection["model"]);
-        let profile = self.model_catalog().profile(id);
-        let mark = profile.map_or_else(|| icon("bolt", 17, LILAC), profile_badge);
         let name = if let Some(saved) = &self.launch.deferred_model {
             saved.model()
         } else if slug.is_empty() && self.remote_draft() {
@@ -131,8 +173,8 @@ impl App {
         } else {
             self.model_name(id, slug)
         };
-        let fallback = if self.launch.deferred_model.is_some() {
-            "Last used · Waiting for T3"
+        let account = if self.launch.deferred_model.is_some() {
+            "Last used, waiting for T3"
         } else if id.is_empty() && self.remote_draft() {
             self.model_catalog().environment.name()
         } else if id.is_empty() {
@@ -140,38 +182,7 @@ impl App {
         } else {
             "Unavailable profile"
         };
-        let provider = profile.map_or(fallback, |p| p.name.as_str());
-        let info = column![
-            line(short(name, 37), 13, INK).font(HEAVY),
-            line(
-                short(provider, 40),
-                12,
-                if profile.is_none() && !id.is_empty() {
-                    AMBER
-                } else {
-                    SOFT
-                }
-            )
-        ]
-        .spacing(1);
-        let button = btn(
-            row![
-                mark,
-                container(info).clip(true).width(Fill),
-                icon("chevron", 13, SOFT)
-            ]
-            .align_y(Center)
-            .spacing(9),
-            Some(Msg::Picker(Some(Picker::Model))),
-            PLATE,
-        )
-        .width(Fill)
-        .padding([7, 11]);
-        hint(
-            button,
-            "Choose a model, reasoning level and permissions",
-            tooltip::Position::Top,
-        )
+        self.model_chip(id, name, account, Some("model, reasoning and permissions"))
     }
 
     fn profile_option(
@@ -401,37 +412,19 @@ impl App {
     }
 
     pub(super) fn thread_model_button(&self, thread: &t3::Thread) -> El<'static> {
-        if self.effort_state().is_none() {
-            return self.model_identity(&thread.provider, &thread.model);
-        }
-        let identity = if thread.busy() {
-            let mut info = Row::new().spacing(7).align_y(Center);
-            if let Some(profile) = self.model_catalog().profile(&thread.provider) {
-                info = info.push(profile_badge(profile));
-            }
-            let name = self.model_name(&thread.provider, &thread.model);
-            container(info.push(line(short(name, 22), 12, INK)))
-                .width(Fill)
-                .clip(true)
-                .into()
+        let help = if self.effort_state().is_none() {
+            None
+        } else if thread.busy() {
+            Some("reasoning for the next queued message")
         } else {
-            self.model_identity(&thread.provider, &thread.model)
+            Some("reasoning for the next message")
         };
-        let button = btn(
-            row![identity, icon("chevron", 13, SOFT)]
-                .align_y(Center)
-                .spacing(6),
-            Some(Msg::Picker(Some(Picker::Model))),
-            PLATE,
+        self.model_chip(
+            &thread.provider,
+            self.model_name(&thread.provider, &thread.model),
+            "Unavailable profile",
+            help,
         )
-        .padding([7, 10])
-        .width(Fill);
-        let help = if thread.busy() {
-            "Choose reasoning for the next queued message"
-        } else {
-            "Choose reasoning for the next message"
-        };
-        hint(button, help, tooltip::Position::Top)
     }
 
     fn effort_levels(&self, docked: bool) -> El<'static> {

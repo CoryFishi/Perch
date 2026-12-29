@@ -934,3 +934,73 @@ fn t3_remote_read_only_link_does_not_allow_start() -> Result<()> {
     ensure!(current_list(&local)?.threads.is_empty() && current_list(&remote)?.threads.is_empty());
     Ok(())
 }
+
+#[test]
+#[ignore = "uploads synthetic files to an isolated Nightly backend"]
+fn t3_attachments_reach_the_provider() -> Result<()> {
+    let run = Isolated::start()?;
+    let mut link = Link::connect(&run.base, false)?;
+    let cfg = Catalog::parse(&link.call("server.getConfig", json!({}))?);
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(8, 8).write_to(&mut png, image::ImageFormat::Png)?;
+    let file = |name: &str, bytes: Vec<u8>| {
+        Attachment::from_bytes(name, bytes)
+            .map(std::sync::Arc::new)
+            .map_err(anyhow::Error::msg)
+    };
+    let shot = file("shot.png", png.into_inner())?;
+    let notes = file("notes.md", b"synthetic notes".to_vec())?;
+    let names = |link: &mut Link, id: &str| -> Result<Vec<Vec<(String, bool)>>> {
+        let sent = link.detail(id)?.messages;
+        Ok(sent
+            .into_iter()
+            .filter(|m| m.who == "user")
+            .map(|m| m.files)
+            .collect())
+    };
+    let both = vec![
+        ("shot.png".to_owned(), true),
+        ("notes.md".to_owned(), false),
+    ];
+
+    // The provider has both, for each of this many turns.
+    let received = |turns| {
+        let events = run.events();
+        [
+            "fixture received a picture",
+            "fixture received the notes file",
+        ]
+        .iter()
+        .all(|line| events.lines().filter(|l| l == line).count() == turns)
+    };
+
+    // Pictures and files without any words.
+    let start = Launch {
+        files: vec![shot.clone(), notes.clone()],
+        ..Default::default()
+    };
+    let list = current_list(&link)?;
+    let Outcome::Started(id, _) = actions::perform(&mut link, &list, &cfg, &Action::Start(start))?
+    else {
+        unreachable!()
+    };
+    let list = until(&mut link, &id, |t| !t.active_run.is_empty() && received(1))?;
+    ensure!(names(&mut link, &id)? == [both.clone()], "Lost on launch");
+    let title = &list.threads[&id].title;
+    ensure!(!title.trim().is_empty(), "The thread has no title");
+    let stop = Organize::Stop(list.threads[&id].active_run.clone());
+    actions::perform(&mut link, &list, &cfg, &Action::Manage(id.clone(), stop))?;
+    let list = until(&mut link, &id, |t| !t.busy())?;
+    let body = Prompt {
+        text: String::new(),
+        files: vec![shot, notes],
+    };
+    let follow = Action::Message(id.clone(), Delivery::Send, body, None);
+    actions::perform(&mut link, &list, &cfg, &follow)?;
+    until(&mut link, &id, |t| !t.active_run.is_empty() && received(2))?;
+    ensure!(
+        names(&mut link, &id)? == [both.clone(), both],
+        "Lost on follow-up"
+    );
+    Ok(())
+}

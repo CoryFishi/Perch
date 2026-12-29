@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 mod artwork;
+mod attach;
+pub use attach::{Attachment, Attachments, Prompt, check_attachments};
 mod catalog;
 pub use catalog::*;
 mod desktop_cache;
@@ -17,6 +19,8 @@ mod integration;
 mod remote;
 pub use remote::{RemoteOrigin, RemoteStarted, RemoteWorkspace};
 mod transport;
+mod voice;
+pub use voice::microphones;
 mod worker;
 pub use transport::{can_connect, desktop, home, local_port};
 pub use worker::*;

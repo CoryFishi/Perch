@@ -45,7 +45,7 @@ impl App {
                     Ok(RawWindowHandle::Win32(h)) => h.hwnd.get() as usize,
                     _ => 0,
                 };
-                Msg::Attached(id, handle)
+                Msg::Ready(id, handle)
             })
         });
         (
@@ -129,7 +129,11 @@ impl App {
         if self.demo
             && let (Some(id), Some(path)) = (self.window, self.capture.clone())
         {
-            return win::screenshot(id).map(move |shot| {
+            // This update replaced the text that was drawn. Wait for the next
+            // frame or the picture lacks it.
+            let redraw = async { tokio::time::sleep(Duration::from_millis(150)).await };
+            let shot = Task::perform(redraw, |_| ()).then(move |_| win::screenshot(id));
+            return shot.map(move |shot| {
                 let save = || -> anyhow::Result<()> {
                     let file = std::io::BufWriter::new(std::fs::File::create(&path)?);
                     let mut encoder = png::Encoder::new(file, shot.size.width, shot.size.height);

@@ -16,7 +16,8 @@ use std::{
     time::Duration,
 };
 
-mod drafts;
+mod attachments;
+pub mod drafts;
 use drafts::{DraftKey, SavedDraft};
 mod events;
 mod models;
@@ -24,6 +25,7 @@ mod remote;
 mod runtime;
 #[cfg(test)]
 mod tests;
+pub mod voice;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activity {
@@ -76,7 +78,7 @@ pub enum ModelScope {
 
 #[derive(Debug, Clone)]
 pub enum Msg {
-    Attached(iced::window::Id, usize),
+    Ready(iced::window::Id, usize),
     Display(window::Display),
     Native(Native),
     Blur,
@@ -103,6 +105,15 @@ pub enum Msg {
     Fold(String),
     Send(t3::Delivery),
     Edit(text_editor::Action),
+    Attach,
+    Paste,
+    Attached(DraftKey, t3::Attachments, Option<String>),
+    Detach(usize),
+    Dictate,
+    Heard(u64, perch::platform::mic::Update),
+    FinishDictation,
+    DropDictation,
+    RetryDictation,
     Picker(Option<Picker>),
     Project(Option<String>),
     Profile(ModelScope),
@@ -238,6 +249,10 @@ pub struct App {
     pub patch_page: usize,
     pub launch: t3::Launch,
     pub editor: text_editor::Content,
+    pub files: t3::Attachments,
+    /// Reads of chosen or pasted files still in progress.
+    pub gathering: usize,
+    pub voice: voice::Voice,
     pub waiting: bool,
     pub audio_error: String,
     pub hidden: bool,
@@ -246,6 +261,8 @@ pub struct App {
     pub t3: Option<Sender<t3::Action>>,
     pub sound: Option<Sender<sound::Command>>,
     generation: u64,
+    /// The file picker is open in front of the panel.
+    choosing: bool,
     reply: Option<String>,
     drafts: HashMap<DraftKey, SavedDraft>,
     sending: Option<drafts::PendingSend>,
@@ -354,9 +371,7 @@ impl App {
         }
         if panel == Panel::Scratch {
             self.switch_reply(None);
-            if !matches!(self.panel, Panel::Scratch | Panel::Settings)
-                && self.editor.text().trim().is_empty()
-            {
+            if !matches!(self.panel, Panel::Scratch | Panel::Settings) && self.draft_is_empty() {
                 self.reset_composer();
             }
         }
@@ -491,12 +506,30 @@ impl App {
         }
     }
     fn send(&mut self, how: t3::Delivery) {
-        let body = self.editor.text();
+        if matches!(self.dictation(), Some(voice::Stage::Failed(_))) {
+            self.error = "Try the recording again or discard it before sending.".into();
+            return;
+        }
+        if self.dictation().is_some() || self.gathering > 0 {
+            // The words or files on their way belong in this message.
+            self.finish_dictation();
+            return;
+        }
+        let body = t3::Prompt {
+            text: self.editor.text(),
+            files: self.files.clone(),
+        };
         if self.waiting
             || self.remote.is_some()
             || self.picker == Some(Picker::Environment)
-            || body.trim().is_empty()
+            || body.is_empty()
         {
+            return;
+        }
+        if !body.files.is_empty()
+            && let Some(reason) = self.attachments_blocked()
+        {
+            self.error = reason.into();
             return;
         }
         let mut reply_effort = None;
@@ -518,7 +551,8 @@ impl App {
                     return;
                 }
                 t3::Action::Start(t3::Launch {
-                    text: body.clone(),
+                    text: body.text.clone(),
+                    files: body.files.clone(),
                     environment: if self.launch.remote.is_some() {
                         self.launch.environment.clone()
                     } else {
@@ -601,6 +635,27 @@ impl App {
             async { tokio::time::sleep(Duration::from_millis(4400)).await },
             move |_| Msg::Fade(value),
         )
+    }
+    /// The text box is on screen.
+    pub fn composing(&self) -> bool {
+        self.picker.is_none()
+            && self.remote.is_none()
+            && match self.panel {
+                Panel::Scratch => true,
+                Panel::Thread => self.tab == Tab::Chat && self.editable(),
+                _ => false,
+            }
+    }
+    // Remember where a draft was written before the first connection.
+    fn claim_environment(&mut self) {
+        if self.panel == Panel::Scratch
+            && self.launch.environment.is_empty()
+            && !self.draft_is_empty()
+        {
+            self.launch
+                .environment
+                .clone_from(&self.catalog.environment.id);
+        }
     }
     fn focus_editor() -> Task<Msg> {
         operation::focus("composer")

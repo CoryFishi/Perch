@@ -306,7 +306,7 @@ fn native_project_navigation() {
     sample.escape();
     sample.size(502, 428);
     // Choose a model, reasoning and permissions in one visit.
-    sample.click(148, 185);
+    sample.click(350, 391);
     sample.size(678, 510);
     sample.click(97, 355);
     sample.size(678, 510);
@@ -320,7 +320,7 @@ fn native_project_navigation() {
     sample.size(678, 510);
     sample.click(637, 78); // Done
     sample.size(502, 428);
-    sample.click(148, 185);
+    sample.click(350, 391);
     sample.size(678, 510);
     sample.escape();
     sample.size(502, 428);
@@ -344,7 +344,7 @@ fn native_demo_controls() {
     sample.enter_text_and_send();
     // One Escape from model settings returns to the running thread.
     sample.size(502, 606);
-    sample.click(180, 576);
+    sample.click(290, 569);
     sample.escape();
     sample.size(502, 606);
     sample.escape();
@@ -473,6 +473,71 @@ fn native_scratch_to_offline_provider() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The file picker opened by the child, once its name field exists.
+fn picker(pid: u32) -> HWND {
+    const NAME: i32 = 1148;
+    let mut dialog = null_mut();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        // SAFETY: walks top-level windows of this thread's desktop and keeps
+        // only a dialog that belongs to the test child.
+        unsafe {
+            dialog = FindWindowExW(null_mut(), dialog, w!("#32770"), w!("Attach files"));
+            let mut owner = 0;
+            GetWindowThreadProcessId(dialog, &mut owner);
+            if !dialog.is_null() && owner == pid && !GetDlgItem(dialog, NAME).is_null() {
+                return dialog;
+            }
+        }
+        sleep(Duration::from_millis(100));
+    }
+    panic!("The file picker did not open");
+}
+
+#[test]
+#[ignore = "attaches a synthetic file through the Windows picker on an inactive desktop"]
+fn native_attachment_to_offline_provider() -> anyhow::Result<()> {
+    let _lock = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    let server = nightly::Isolated::start()?;
+    let notes = server.base.join("notes.md");
+    std::fs::write(&notes, "synthetic notes")?;
+    let desktop = Desktop::create();
+    let mut ui = Running::start(&desktop, Some(&server), false);
+    sleep(Duration::from_secs(2));
+    ui.post(WM_HOTKEY, 19170, 0x00200003);
+    ui.size(502, 428);
+    ui.click(38, 391); // Attach
+    let dialog = picker(ui.process.id);
+    sleep(Duration::from_millis(600));
+    let path: Vec<u16> = notes.to_str().unwrap().encode_utf16().chain([0]).collect();
+    // SAFETY: the dialog belongs to the test child and Windows copies the text.
+    unsafe {
+        let combo = GetDlgItem(GetDlgItem(dialog, 1148), 1148);
+        let name = FindWindowExW(combo, null_mut(), w!("Edit"), null_mut());
+        assert!(!name.is_null());
+        SendMessageW(name, WM_SETTEXT, 0, path.as_ptr() as isize);
+        PostMessageW(GetDlgItem(dialog, IDOK), BM_CLICK, 0, 0);
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    // SAFETY: only asks whether the dialog still exists.
+    while unsafe { IsWindow(dialog) } != 0 {
+        anyhow::ensure!(Instant::now() < deadline, "The picker stayed open");
+        sleep(Duration::from_millis(100));
+    }
+    sleep(Duration::from_millis(600));
+    ui.size(502, 428); // Choosing a file leaves the draft open.
+    ui.click(462, 391); // Start
+    let deadline = Instant::now() + Duration::from_secs(18);
+    while !server.events().contains("fixture received the notes file") {
+        anyhow::ensure!(Instant::now() < deadline, "The file did not arrive");
+        sleep(Duration::from_millis(120));
+    }
+    ui.size(502, 606);
+    ui.exit();
+    assert_eq!(server.events().matches("turn/start").count(), 1);
+    Ok(())
+}
+
 #[test]
 #[ignore = "clicks Start with a selected project and secondary offline account"]
 fn native_project_and_profile_to_offline_provider() -> anyhow::Result<()> {
@@ -496,7 +561,7 @@ fn native_project_and_profile_to_offline_provider() -> anyhow::Result<()> {
     ui.click(x + 119, y + 130); // This PC
     ui.click(x + 110, y + 215); // Sample project, below Scratch
     ui.size(800, 626);
-    ui.click(x + 156, y + 184); // Model
+    ui.click(x + 350, 589); // Model
     let picker = (976, 626);
     ui.size(picker.0, picker.1);
     ui.keys(b"SEC PERCH");
@@ -509,7 +574,7 @@ fn native_project_and_profile_to_offline_provider() -> anyhow::Result<()> {
     ui.click(x + 635, y + 77); // Done
     ui.size(800, 626);
     ui.keys(b"TEST");
-    ui.click(x + 444, 597); // Start
+    ui.click(x + 462, 589); // Start
     let deadline = Instant::now() + Duration::from_secs(18);
     while !server.secondary_events().contains("turn/start") {
         anyhow::ensure!(
@@ -639,7 +704,7 @@ fn native_remote_scratch_and_project() -> anyhow::Result<()> {
     ui.size(502, 606); // Machine page with confirmation, no local chat or focus change.
     ui.click(435, 212); // New on the sample project below the receipt
     ui.size(502, 428);
-    ui.click(155, 183);
+    ui.click(350, 391); // Model
     ui.size(678, 510);
     ui.keys(b"SEC PERCH");
     ui.click(350, 196);
@@ -647,7 +712,7 @@ fn native_remote_scratch_and_project() -> anyhow::Result<()> {
     ui.click(632, 76);
     ui.size(502, 428);
     ui.keys(b"TEST");
-    ui.click(444, 398);
+    ui.click(462, 391); // Start
     wait_for_turn(true)?;
     ui.size(502, 606);
     ui.exit();
@@ -707,6 +772,8 @@ fn native_rendered_panels() {
         ("followup", 502, 606),
         ("chat", 502, 606),
         ("reply", 502, 606),
+        ("attached", 502, 606),
+        ("dictating", 502, 606),
         ("selected", 502, 428),
         ("favorites", 678, 510),
         ("float-model", 976, 626),

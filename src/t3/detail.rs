@@ -20,6 +20,8 @@ pub struct Chat {
     pub who: String,
     pub text: String,
     pub body: Document,
+    /// Names of attached files, with whether each is a picture.
+    pub files: Vec<(String, bool)>,
     pub streaming: bool,
     /// Milliseconds since the Unix epoch, or 0.
     pub time: i64,
@@ -242,7 +244,7 @@ impl Detail {
         let shown: Vec<_> = messages
             .iter()
             .skip(skip)
-            .filter(|m| !text(&m["text"]).trim().is_empty())
+            .filter(|m| !text(&m["text"]).trim().is_empty() || !array(&m["attachments"]).is_empty())
             .collect();
         d.messages = shown
             .iter()
@@ -253,6 +255,10 @@ impl Detail {
                 let mut chat = Chat {
                     streaming: m["streaming"] == true,
                     time: ts(&m["createdAt"]),
+                    files: array(&m["attachments"])
+                        .iter()
+                        .map(|a| (text(&a["name"]).into(), a["type"] == "image"))
+                        .collect(),
                     ..Chat::new(text(&m["role"]), content)
                 };
                 if cut {
@@ -650,6 +656,16 @@ mod tests {
         let packet = d.reply(&d.requests[0], &feedback).unwrap();
         assert_eq!(packet["decision"], "decline");
         assert_eq!(packet["feedback"], "Please run only the unit suite.");
+    }
+    #[test]
+    fn messages_keep_the_names_of_their_attachments() {
+        let d = Detail::parse(&json!({"thread":{"id":"t"},"messages":[
+            {"id":"m","role":"user","text":"","attachments":[
+                {"type":"image","id":"a","name":"shot.png"},
+                {"type":"file","id":"b","name":"notes.md"}]}]}));
+        assert_eq!(d.messages.len(), 1, "A message can be files alone");
+        let files = [("shot.png".into(), true), ("notes.md".into(), false)];
+        assert_eq!(d.messages[0].files, files);
     }
     #[test]
     fn t3_only_message_questions_can_be_dismissed() {

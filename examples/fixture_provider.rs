@@ -182,6 +182,18 @@ fn main() {
                 {
                     let _ = writeln!(log, "fixture received exact keyboard text");
                 }
+                for part in p["input"].as_array().into_iter().flatten() {
+                    let kind = part["type"].as_str().unwrap_or_default();
+                    if kind.to_ascii_lowercase().contains("image") {
+                        let _ = writeln!(log, "fixture received a picture");
+                    }
+                    if part["text"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("notes.md"))
+                    {
+                        let _ = writeln!(log, "fixture received the notes file");
+                    }
+                }
                 tid = uuid::Uuid::new_v4().to_string();
                 json!({"turn":turn(&tid,"inProgress")})
             }

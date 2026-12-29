@@ -105,7 +105,6 @@ pub struct EffortState<'a> {
     pub locked: bool,
 }
 
-#[cfg(test)]
 impl EffortState<'_> {
     pub fn label(&self) -> &str {
         if self.locked {

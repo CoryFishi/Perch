@@ -89,6 +89,9 @@ impl Queue {
         if config.environment.id != host || host == id || !config.peers.contains(id) {
             return Err(UNLINKED);
         }
+        if launch.is_some_and(|l| !l.files.is_empty()) {
+            return Err("Perch can’t send attachments to another machine.");
+        }
         let peer = config.linked.iter().find(|e| e.id == id).ok_or(UNLINKED)?;
         let target = Environment {
             id: id.into(),

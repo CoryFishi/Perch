@@ -10,7 +10,7 @@ A small Windows 11 bar for T3 Code, Spotify and Windows sound. Perch is an indep
 
 Save **Perch.exe** in a folder you want to keep and open it. It's a portable, unsigned app. Windows may show a publisher warning. To verify the download, run `Get-FileHash .\Perch.exe -Algorithm SHA256` in PowerShell from the download folder and compare the hash with the one on the release page.
 
-Click the **bot → + New thread** or press **Ctrl + Alt + Space**. A fresh draft starts in Scratch. Use **Environment** and **Project** at the top to choose where to work. Click the model below them to pick a provider profile, then type a prompt and click **Start** or press **Enter**. **Shift + Enter** inserts a line. **Esc** closes a menu, goes back or collapses the bar. When you collapse it, Perch tries to return focus to the previous window.
+Click the **bot → + New thread** or press **Ctrl + Alt + Space**. A fresh draft starts in Scratch. Use **Environment** and **Project** at the top to choose where to work. Click the model name inside the text box to pick a provider profile, then type a prompt and click the **arrow** or press **Enter**. **Shift + Enter** inserts a line. **Esc** closes a menu, goes back or collapses the bar. When you collapse it, Perch tries to return focus to the previous window.
 
 Use the local **T3 Code Nightly** desktop app for agent work. Sound controls run independently. To control Spotify, start playback in the Spotify desktop app. No Spotify sign-in is needed.
 
@@ -24,7 +24,9 @@ The app runs as your regular Windows user. It installs no service or startup ent
 | **Bell** | Show pending requests across every local project. Click again for all threads. |
 | **+ New thread** | Start in Scratch or the filtered project. Choose **Environment** and **Project**, then click the model name for more settings. For a new Git worktree, turn on **Worktree** and optionally change the base from HEAD. |
 | **Model name** | Choose a profile, model, reasoning level and permissions in one picker. Click **Done** to return to your draft. Local threads default to **Auto**. Linked machines use **Ask first**. |
-| **Chat** | Read [formatted replies](docs/screens/reply.png) with links, tables and code blocks. Web links open in your browser and file links show the file in File Explorer. Code blocks have **copy** and **wrap** buttons. Send a follow-up, steer the active turn or queue a separate one. When a turn is active, Enter steers and **Queue** schedules the follow-up. |
+| **Chat** | Read [formatted replies](docs/screens/reply.png) with links, tables and code blocks. Web links open in your browser and file links show the file in File Explorer. Code blocks have **copy** and **wrap** buttons. Send a follow-up, steer the active turn or queue a separate one. When a turn is active, Enter steers. The buttons beside the arrow stop the turn or queue the message for after it. |
+| **Paperclip** | [Attach files or pictures](docs/screens/attached.png), or paste them into the text box with **Ctrl + V**. |
+| **Microphone in the text box** | [Dictate](docs/screens/dictating.png). Click the check mark or press **Enter** to add the words to your message, or **Esc** to discard the recording. |
 | **Review** or **Question** | Review the details, choose a response and confirm a permission, or send answers. Closing the panel grants nothing. |
 | **Changes** | See saved changes from T3 checkpoints. Use the arrows on large diffs to move through pages. |
 | **Manage** | Pin, unpin, snooze, wake, settle, reopen, stop an active turn or open related threads. Stopping one turn lets the queue continue. |
@@ -37,7 +39,7 @@ The app runs as your regular Windows user. It installs no service or startup ent
 
 Active rows show the project above the title and the T3 environment below it. Settled rows use the project icon for a compact history. Perch displays T3's artwork, chosen emoji, Lucide icon or colored initials. **No project** means the thread started in Scratch.
 
-Open [Environments](docs/screens/choose-environment.png) from **New thread**, or click the machine name in **Threads**. Choose a [linked machine](docs/screens/desktop-projects.png), then **+ Scratch** or **New** next to a project. From an existing draft, click **Choose** to move the prompt. Check the [machine and project](docs/screens/remote-project.png), type your prompt and click **Start**. After T3 accepts it, [Open in T3](docs/screens/remote-started.png) takes you to that thread for replies and approvals.
+Open [Environments](docs/screens/choose-environment.png) from **New thread**, or click the machine name in **Threads**. Choose a [linked machine](docs/screens/desktop-projects.png), then **+ Scratch** or **New** next to a project. From an existing draft, click **Choose** to move the prompt. Check the [machine and project](docs/screens/remote-project.png), type your prompt and click the arrow. After T3 accepts it, [Open in T3](docs/screens/remote-started.png) takes you to that thread for replies and approvals.
 
 Seeing a machine in T3 Desktop means you can browse its cached shortcuts. To start work there, ask T3 on this PC to link the machine for new threads. Approve the link card with **Ask first** or broader access and refresh Environments. A read-only link allows browsing only. If the machine is [offline](docs/screens/remote-offline.png), the prompt stays in Perch.
 
@@ -55,6 +57,12 @@ Perch remembers the profile, model and reasoning level of the last message T3 ac
 
 Perch matches the exact profile within the same T3 environment. If that combination is unavailable, a new draft uses its project or T3 defaults. If only the reasoning level is missing, the model stays selected. Worktree settings still come from the project. **T3 default** restores the environment’s model and reasoning for the current draft. Manage accounts, favorites and hidden models in T3.
 
+### Attachments and dictation
+
+You can attach up to 100 files to a message. T3 accepts pictures up to 10 MB each and other files up to 50 MB. A message can be files alone. Perch reads a file again when you send it, so the agent gets its current contents. Attachments wait with their draft and are sent only to T3 on this PC. T3 doesn't accept them for a linked machine.
+
+Dictation uses the speech model, language, custom words and microphone order you chose in T3 under **Settings → Voice**. T3 must be running and a model must be installed. Perch adds the words at the cursor and never sends them for you. Opening another thread or closing the panel ends the recording and keeps the words in the draft you spoke them for. If T3 can't transcribe a recording, click **Try again**.
+
 ### Reasoning and permissions
 
 Click the model name in [New thread](docs/screens/scratch.png). In the [model picker](docs/screens/reasoning.png), choose a level under **Reasoning** on the right and a permission mode along the bottom. Click **Done** to return to the draft. On narrow screens, hover over a profile badge to see the full name.
@@ -63,7 +71,7 @@ Click the model name in [New thread](docs/screens/scratch.png). In the [model pi
 
 A check marks the selected level. **Default** marks the model's default when T3 reports one. Project and thread settings can override that default. Some providers call this control **Thinking Level**. If your Claude prompt contains the word *ultrathink*, remove it to change the level manually.
 
-In an [existing thread](docs/screens/followup.png), click the model name to set the effort for your next message. While a turn runs, the [model settings](docs/screens/effort.png) apply to the next queued message. **Steer** keeps the running turn's effort. Existing thread permissions stay unchanged.
+In an [existing thread](docs/screens/followup.png), click the model name to set the effort for your next message. While a turn runs, the [model settings](docs/screens/effort.png) apply to the next queued message. Steering keeps the running turn's effort. Existing thread permissions stay unchanged.
 
 ## Layout and alerts
 
@@ -87,16 +95,16 @@ These examples use simulated projects, profiles, threads, music and devices. [Sc
 - **Auto** can approve actions without prompting you. To review protected actions yourself, choose **Ask first** in the model picker before starting the thread. **Full access** requires an explicit selection and displays a warning in the composer.
 - The app uses T3's own agent accounts and permissions. Real prompts run real work and can incur provider charges. If a send times out, check the thread in T3 before trying again.
 - Review cards use T3's permitted choices. Session and project approvals may affect future actions. Perch displays warnings and checks that the same request and proposed edit are still live before sending a decision. If T3 supplies paths without a patch, the card says so. Secret, sign-in and unsupported requests stay in T3.
-- Perch saves the layout, glass, monitor, shortcut, alert sound, agent icon and model preferences in `%LOCALAPPDATA%\Perch\settings.json`. Each preference contains only the environment, profile and model identifiers plus an available reasoning option. Unsent text is held in memory and lost on exit. T3 stores work you submit. A copy button writes the selected message, code block or diff to your Windows clipboard.
+- Perch saves the layout, glass, monitor, shortcut, alert sound, agent icon and model preferences in `%LOCALAPPDATA%\Perch\settings.json`. Each preference contains only the environment, profile and model identifiers plus an available reasoning option. Unsent text, attachments and recordings are held in memory and lost on exit. T3 stores work you submit. A copy button writes the selected message, code block or diff to your Windows clipboard.
 - An agent chooses the links in its replies. Perch opens only http and https addresses, never launches a linked file and refuses network paths. It has no button to run a code block.
 
 ## Compatibility and recovery
 
 Perch targets the local Windows installation of T3 Code Nightly. It reads the local profile in `%USERPROFILE%\.t3` or `T3CODE_HOME` and looks for the desktop in `%LOCALAPPDATA%\Programs\t3code`. **Settings → Reconnect** refreshes the connection and model list without launching a closed desktop. If an update changes Nightly's protocol, use T3 for work until the adapter is updated. Windows sound and Spotify operate independently.
 
-The sidebar shows threads and projects from the connected local profile. The environment picker also shows saved machines. Their cached projects and recent thread titles can be incomplete or out of date. Open the machine in T3 and refresh the picker to update them. Perch sends remote launches through the local T3 server, which manages the links and credentials. A failed remote launch never reroutes the prompt to this PC. If the result is uncertain, check T3 for the thread before clicking **Allow retry** and **Start**. Private filters, transient drag positions, unsent desktop drafts and each client's collapsed groups may differ. Perch shows recent text and activity. Open T3 for older history, attachments and special tools.
+The sidebar shows threads and projects from the connected local profile. The environment picker also shows saved machines. Their cached projects and recent thread titles can be incomplete or out of date. Open the machine in T3 and refresh the picker to update them. Perch sends remote launches through the local T3 server, which manages the links and credentials. A failed remote launch never reroutes the prompt to this PC. If the result is uncertain, check T3 for the thread before clicking **Allow retry** and the arrow. Private filters, transient drag positions, unsent desktop drafts and each client's collapsed groups may differ. Perch shows recent text and activity. Open T3 for older history, attachments and special tools.
 
-The mic switch in Sound controls the default Windows input. An app with its own mute or a different input can behave differently. Perch never starts a microphone recording. Output selection targets the console and multimedia defaults and preserves the communications role. Some apps pin their own devices. If switching fails, use **Windows Sound**. The mixer lists Windows audio sessions on the chosen output, grouped by executable when possible. Spotify requires a desktop media session. A browser playing music is left alone. Songs, covers and positions come from Windows and are not saved. Spotify can turn off controls, such as skipping during an ad, and Perch grays them out. Playlists, search, the queue and liked songs stay in Spotify.
+The mic switch in Sound controls the default Windows input. An app with its own mute or a different input can behave differently. Perch records only while the composer shows the level meter. The recording stays in memory, goes only to T3 on this PC and is discarded once it becomes text. Output selection targets the console and multimedia defaults and preserves the communications role. Some apps pin their own devices. If switching fails, use **Windows Sound**. The mixer lists Windows audio sessions on the chosen output, grouped by executable when possible. Spotify requires a desktop media session. A browser playing music is left alone. Songs, covers and positions come from Windows and are not saved. Spotify can turn off controls, such as skipping during an ad, and Perch grays them out. Playlists, search, the queue and liked songs stay in Spotify.
 
 ## Build and verify from source
 

@@ -1,6 +1,7 @@
 //! The explicit --demo process never connects to T3 or Windows audio.
 use crate::app::{App, Directory, Msg, Panel, Picker, Tab};
 use iced::futures::channel::mpsc::UnboundedSender;
+use perch::platform::mic::Update;
 use perch::{
     platform::sound as audio,
     t3::{self, Action, Event, Organize, Outcome},
@@ -44,6 +45,28 @@ fn reply(now: i64) -> Vec<t3::Chat> {
             ..t3::Chat::new("assistant", REPLY.into())
         },
     ]
+}
+
+fn sample_files() -> t3::Attachments {
+    let mockup = image::RgbaImage::from_fn(120, 80, |x, y| {
+        image::Rgba(match (x / 8, y / 8) {
+            (2..=6, 2..=7) => [198, 181, 255, 255],
+            (8..=12, 2 | 4) => [241, 242, 246, 255],
+            _ => [58, 52, 84, 255],
+        })
+    });
+    let mut png = std::io::Cursor::new(Vec::new());
+    mockup
+        .write_to(&mut png, image::ImageFormat::Png)
+        .expect("sample picture");
+    [
+        ("Mockup.png", png.into_inner()),
+        ("layout-notes.md", vec![b' '; 2300]),
+    ]
+    .into_iter()
+    .filter_map(|(name, bytes)| t3::Attachment::from_bytes(name, bytes).ok())
+    .map(Arc::new)
+    .collect()
 }
 
 pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
@@ -322,16 +345,29 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
                 _ => app.project_filter = Some("Atlas".into()),
             }
         }
-        "review" | "question" | "chat" | "reply" | "followup" | "effort" | "manage" | "diff"
-        | "confirm" | "edit" => {
+        "review" | "question" | "chat" | "reply" | "attached" | "dictating" | "followup"
+        | "effort" | "manage" | "diff" | "confirm" | "edit" => {
             let id = match scene {
                 "question" => "1",
                 "chat" | "effort" | "manage" => "2",
-                "followup" | "reply" => "3",
+                "followup" | "reply" | "attached" | "dictating" => "3",
                 _ => "0",
             };
             let _ = app.update(Msg::Open(id.into()));
             let _ = app.update(Msg::T3(Event::Content(Arc::new(details[id].clone()))));
+            if scene == "attached" {
+                app.files = sample_files();
+                app.editor = iced::widget::text_editor::Content::with_text(
+                    "The button overlaps the title on small screens. Match this mockup.",
+                );
+            }
+            if scene == "dictating" {
+                let _ = app.update(Msg::Dictate);
+                for i in 0..crate::app::voice::BARS {
+                    let level = 0.5 + 0.45 * (i as f32 * 0.9).sin() * (i as f32 * 0.23).cos();
+                    let _ = app.update(Msg::Heard(1, Update::Level(level)));
+                }
+            }
             if scene == "effort" {
                 let _ = app.update(Msg::Picker(Some(Picker::Model)));
             }
@@ -569,7 +605,7 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
                         }
                     }
                     if let Some(d) = details.get_mut(&id) {
-                        d.messages.push(t3::Chat::new("user", text))
+                        d.messages.push(t3::Chat::new("user", text.text))
                     }
                     emit(Event::Complete(Outcome::Sent(id.clone(), None)));
                     id
@@ -611,6 +647,14 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
                     continue;
                 }
                 Action::RefreshModels => continue,
+                Action::PrepareVoice => continue,
+                Action::Transcribe(id, _) => {
+                    emit(Event::Transcript(
+                        id,
+                        Ok("Keep the retry limit at three and add a test for it.".into()),
+                    ));
+                    continue;
+                }
                 Action::Reconnect | Action::RefreshProjects => {
                     emit(Event::Online(catalog.clone()));
                     emit(Event::List(Arc::new(list.clone()), vec![]));
