@@ -85,14 +85,15 @@ fn style(bg: Color, radius: impl Into<iced::border::Radius>) -> container::Style
     }
 }
 /// Clear enough for the blur to show, dark enough to keep text readable. The
-/// tint is slate because a black one vanishes over dark windows.
+/// tint is slate because a black one vanishes over dark windows. The edge
+/// stays faint because a bright one pixel line looks jagged on the curves.
 fn glass(tint: impl Into<Background>, radius: iced::border::Radius) -> container::Style {
     container::Style {
         background: Some(tint.into()),
         border: Border::default()
             .rounded(radius)
             .width(1)
-            .color(Color::from_rgba(1., 1., 1., 0.26)),
+            .color(Color::from_rgba(1., 1., 1., 0.07)),
         ..Default::default()
     }
 }
