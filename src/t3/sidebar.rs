@@ -1,0 +1,513 @@
+use serde_json::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Section {
+    Pinned,
+    Active,
+    Working,
+    Snoozed,
+    Settled,
+}
+
+use chrono::{DateTime, Utc};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
+
+pub fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+pub fn array(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+fn ts(v: &Value) -> i64 {
+    text(v)
+        .parse::<DateTime<Utc>>()
+        .map(|t| t.timestamp_millis())
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Project {
+    pub id: String,
+    pub title: String,
+    pub root: String,
+    pub model: Value,
+    pub worktree: bool,
+    pub scratch: bool,
+    pub updated: i64,
+}
+impl Project {
+    fn parse(v: &Value) -> Self {
+        let title = text(&v["title"]);
+        let root = text(&v["workspaceRoot"]);
+        Self {
+            id: text(&v["id"]).into(),
+            title: title.into(),
+            root: root.into(),
+            model: v["defaultModelSelection"].clone(),
+            worktree: v["defaultThreadEnvMode"] == "worktree",
+            updated: ts(&v["updatedAt"]),
+            scratch: v["isScratch"] == true
+                || title == "No project"
+                || root.replace('\\', "/").ends_with("/.t3/scratch"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Thread {
+    pub id: String,
+    pub title: String,
+    pub project: String,
+    pub worktree: String,
+    pub model: String,
+    pub provider: String,
+    pub status: String,
+    pub run: String,
+    pub active_run: String,
+    pub request: String,
+    pub request_kind: String,
+    pub user_only: bool,
+    pub pinned: bool,
+    pub settled: bool,
+    pub snooze: i64,
+    pub group: String,
+    pub group_name: String,
+    pub parent: String,
+    pub created: i64,
+    pub updated: i64,
+    pub sent: i64,
+    pub completed: i64,
+    pub error: String,
+    pub detached: bool,
+    pub pin_key: String,
+    pub active_key: String,
+    pub active_at: i64,
+    pub unsettled_at: i64,
+    pub settled_at: i64,
+    pub requested: i64,
+    pub quiet: bool,
+    pub branch: String,
+    pub guest: bool,
+    pub plan: bool,
+}
+impl Thread {
+    pub fn parse(v: &Value) -> Self {
+        let req = &v["pendingRuntimeRequest"];
+        let child =
+            v["lineage"]["relationshipToParent"] == "subagent" || v["lineage"]["sideChat"] == true;
+        let snoozed = ts(&v["snoozedAt"]);
+        let completed = ts(&v["latestRunCompletedAt"]);
+        let bad = v["status"] == "failed";
+        let wake = (!req.is_null()
+            && (req["kind"] != "user_input" || ts(&req["createdAt"]) > snoozed))
+            || (bad && completed > snoozed)
+            || v["pendingGuestMessageCount"].as_u64().unwrap_or_default() > 0;
+        let status = if !v["activityRunStatus"].is_null() {
+            text(&v["activityRunStatus"])
+        } else {
+            text(&v["status"])
+        };
+        let id = text(&v["id"]).to_owned();
+        Self {
+            id,
+            title: text(&v["title"]).into(),
+            project: text(&v["projectId"]).into(),
+            worktree: text(&v["worktreePath"]).into(),
+            model: text(&v["modelSelection"]["model"]).into(),
+            provider: text(&v["providerInstanceId"]).into(),
+            status: status.into(),
+            run: text(&v["latestRunId"]).into(),
+            active_run: text(&v["activeRunId"]).into(),
+            request: text(&req["id"]).into(),
+            request_kind: text(&req["kind"]).into(),
+            user_only: req["userOnly"] == true,
+            pinned: !v["pinnedAt"].is_null(),
+            settled: v["settledOverride"] == "settled",
+            snooze: if wake { 0 } else { ts(&v["snoozedUntil"]) },
+            group: text(&v["group"]["id"]).into(),
+            group_name: text(&v["group"]["name"]).into(),
+            parent: if child {
+                text(&v["lineage"]["parentThreadId"]).into()
+            } else {
+                String::new()
+            },
+            created: ts(&v["createdAt"]),
+            updated: ts(&v["updatedAt"]),
+            completed,
+            sent: ts(&v["latestUserAuthoredMessageAt"]).max(ts(&v["latestUserMessageAt"])),
+            requested: ts(&v["latestRunRequestedAt"]),
+            error: text(&v["lastError"]).chars().take(600).collect(),
+            detached: !v["movedTo"].is_null(),
+            pin_key: text(&v["pinOrderKey"]).into(),
+            active_key: text(&v["activeOrderKey"]).into(),
+            active_at: ts(&v["activeOrderAt"]),
+            unsettled_at: ts(&v["unsettledAt"]),
+            settled_at: ts(&v["settledAt"]),
+            quiet: v["latestRunQuiet"] == true,
+            branch: text(&v["branch"]).into(),
+            guest: v["pendingGuestMessageCount"].as_u64().unwrap_or_default() > 0,
+            plan: v["interactionMode"] == "plan" && v["hasActionableProposedPlan"] == true,
+        }
+    }
+    pub fn busy(&self) -> bool {
+        !self.active_run.is_empty()
+            || matches!(
+                self.status.as_str(),
+                "preparing" | "queued" | "starting" | "running" | "waiting"
+            )
+    }
+    pub fn state(&self) -> &str {
+        if !self.request.is_empty() {
+            if self.request_kind == "user_input" {
+                "question"
+            } else {
+                "approval"
+            }
+        } else if self.busy() {
+            "running"
+        } else if self.status == "failed" || self.status == "error" {
+            "failed"
+        } else if self.status == "completed" || self.status == "idle" && self.completed > 0 {
+            "completed"
+        } else {
+            &self.status
+        }
+    }
+    pub fn stamp(&self) -> String {
+        format!(
+            "{}:{}",
+            self.state(),
+            if self.request.is_empty() {
+                &self.run
+            } else {
+                &self.request
+            }
+        )
+    }
+    fn base(&self) -> i64 {
+        self.created.max(self.unsettled_at)
+    }
+    fn active_order(&self, working: bool, formed: Option<i64>) -> Option<String> {
+        let mut base = self.base();
+        if working {
+            let returned = self.requested.max(self.completed);
+            base = base.max(formed.map_or(returned, |f| returned.min(f)));
+        }
+        if !self.active_key.is_empty() && (!working || self.active_at >= base && self.active_at > 0)
+        {
+            return Some(if working {
+                self.active_key
+                    .clone()
+                    .max(time_key(self.active_at + 60_000))
+            } else {
+                self.active_key.clone()
+            });
+        }
+        formed.map(|_| time_key(base))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Sidebar {
+    pub projects: Vec<Project>,
+    pub threads: HashMap<String, Arc<Thread>>,
+    pub order: Vec<(Section, String)>,
+    pub children: HashMap<String, Vec<String>>,
+    pub working: bool,
+    pub by_sent: bool,
+    pub event_log: String,
+    pub sequence: u64,
+}
+impl Sidebar {
+    pub fn from_value(v: &Value, working: bool, by_sent: bool, now: i64) -> Self {
+        let mut s = Self {
+            projects: array(&v["projects"])
+                .iter()
+                .filter(|p| p["archivedAt"].is_null())
+                .map(Project::parse)
+                .collect(),
+            working,
+            by_sent,
+            event_log: text(&v["eventLogId"]).into(),
+            sequence: v["snapshotSequence"].as_u64().unwrap_or_default(),
+            ..Default::default()
+        };
+        s.projects.sort_by_key(|p| Reverse(p.updated));
+        for row in array(&v["threads"]) {
+            s.set_thread(row)
+        }
+        s.sort(now);
+        s
+    }
+    fn set_thread(&mut self, t: &Value) {
+        let id = text(&t["id"]);
+        if id.is_empty() {
+            return;
+        }
+        if !t["archivedAt"].is_null() || !t["deletedAt"].is_null() {
+            self.threads.remove(id);
+        } else {
+            self.threads.insert(id.into(), Arc::new(Thread::parse(t)));
+        }
+    }
+    pub fn project(&self, id: &str) -> Option<&Project> {
+        self.projects.iter().find(|p| p.id == id)
+    }
+    pub fn project_label(&self, id: &str) -> &str {
+        self.project(id)
+            .map_or("Scratch", |p| if p.scratch { "Scratch" } else { &p.title })
+    }
+    pub fn apply(&mut self, v: &Value) -> bool {
+        let seq = v["sequence"].as_u64().unwrap_or(0);
+        if seq != 0 && seq <= self.sequence {
+            return false;
+        }
+        self.sequence = self.sequence.max(seq);
+        match text(&v["kind"]) {
+            "thread.updated" if v["location"] != "archive" => self.set_thread(&v["thread"]),
+            "thread.updated" | "thread.removed" => {
+                self.threads.remove(
+                    v["threadId"]
+                        .as_str()
+                        .unwrap_or_else(|| text(&v["thread"]["id"])),
+                );
+            }
+            "project.updated" => {
+                let p = Project::parse(&v["project"]);
+                self.projects.retain(|it| it.id != p.id);
+                if v["project"]["archivedAt"].is_null() {
+                    self.projects.push(p);
+                    self.projects.sort_by_key(|p| Reverse(p.updated))
+                }
+            }
+            "project.removed" => self.projects.retain(|p| p.id != text(&v["projectId"])),
+            _ => return false,
+        }
+        true
+    }
+    pub fn sort(&mut self, now: i64) {
+        self.children.clear();
+        let mut visible = Vec::new();
+        let mut pinned = HashSet::new();
+        for row in self.threads.values() {
+            let t = &**row;
+            if !t.parent.is_empty() && self.threads.contains_key(&t.parent) {
+                self.children
+                    .entry(t.parent.clone())
+                    .or_default()
+                    .push(t.id.clone());
+                continue;
+            }
+            if t.pinned && t.snooze <= now && !t.settled && !t.group.is_empty() {
+                pinned.insert(&t.group);
+            }
+            visible.push(t);
+        }
+        for ids in self.children.values_mut() {
+            ids.sort_by_key(|id| self.threads[id].created)
+        }
+        let mut parts: [Vec<&Thread>; 5] = Default::default();
+        for &t in &visible {
+            let category = if t.snooze > now {
+                Section::Snoozed
+            } else if t.settled {
+                Section::Settled
+            } else if t.pinned || pinned.contains(&t.group) {
+                Section::Pinned
+            } else if self.working
+                && t.group.is_empty()
+                && !t.guest
+                && t.request.is_empty()
+                && t.busy()
+                && !self
+                    .children
+                    .get(&t.id)
+                    .is_some_and(|a| a.iter().any(|id| !self.threads[id].request.is_empty()))
+            {
+                Section::Working
+            } else {
+                Section::Active
+            };
+            parts[category as usize].push(t);
+        }
+        self.order.clear();
+        for section in [
+            Section::Pinned,
+            Section::Active,
+            Section::Working,
+            Section::Snoozed,
+            Section::Settled,
+        ] {
+            let rows = &mut parts[section as usize];
+            if rows.is_empty() {
+                continue;
+            }
+            match section {
+                Section::Active if self.by_sent => {
+                    rows.sort_by_key(|t| (Reverse(t.created.max(t.sent)), &t.id))
+                }
+                Section::Pinned | Section::Active => {
+                    let pinned = section == Section::Pinned;
+                    let keys = order_keys(
+                        rows,
+                        if pinned { rows } else { &visible },
+                        pinned,
+                        self.working,
+                    );
+                    rows.sort_by_cached_key(|t| (keys[&t.id].clone(), t.id.clone()));
+                }
+                Section::Working => rows.sort_by_key(|t| (Reverse(t.created.max(t.sent)), &t.id)),
+                Section::Snoozed => rows.sort_by_key(|t| (t.snooze, &t.id)),
+                Section::Settled => rows
+                    .sort_by_key(|t| (Reverse(t.settled_at.max(t.completed).max(t.sent)), &t.id)),
+            }
+            let mut groups: HashMap<&str, Vec<&Thread>> = HashMap::new();
+            for &t in rows.iter().filter(|t| !t.group.is_empty()) {
+                groups.entry(&t.group).or_default().push(t)
+            }
+            let first = matches!(section, Section::Active | Section::Working) && !self.by_sent;
+            if first {
+                rows.sort_by_key(|t| t.group.is_empty());
+            }
+            for t in rows {
+                if t.group.is_empty() || self.by_sent && section == Section::Active {
+                    self.order.push((section, t.id.clone()));
+                } else if let Some(members) = groups.remove(t.group.as_str()) {
+                    self.order
+                        .extend(members.into_iter().map(|m| (section, m.id.clone())));
+                }
+            }
+        }
+    }
+}
+
+// T3 places implicit times and drag-and-drop keys in one lexicographic space.
+fn time_key(ms: i64) -> String {
+    let max = 26_i64.pow(10) - 1;
+    let n = max - ms.clamp(0, max);
+    let body: String = (0..10)
+        .rev()
+        .map(|i| (b'a' + (n / 26_i64.pow(i) % 26) as u8) as char)
+        .collect();
+    format!("0{body}n")
+}
+
+fn order_keys<'a>(
+    rows: &[&'a Thread],
+    all: &[&'a Thread],
+    pinned: bool,
+    working: bool,
+) -> HashMap<&'a String, String> {
+    let mut keys = HashMap::new();
+    let mut groups: HashMap<&str, Vec<&Thread>> = HashMap::new();
+    for &t in all.iter().filter(|x| !x.group.is_empty()) {
+        groups.entry(&t.group).or_default().push(t)
+    }
+    for &t in rows.iter().filter(|t| t.group.is_empty()) {
+        let key = if pinned {
+            if t.pin_key.is_empty() {
+                format!("~{:020}", i64::MAX - t.created)
+            } else {
+                t.pin_key.clone()
+            }
+        } else {
+            t.active_order(working, Some(i64::MAX)).unwrap_or_default()
+        };
+        keys.insert(&t.id, key);
+    }
+    for members in groups.values_mut() {
+        members.sort_by_key(|t| (t.created, &t.id));
+        let formation = members.get(1).map_or(i64::MAX, |t| t.created);
+        let first = members[0];
+        let sorted: Vec<_> = members
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if pinned {
+                    (!t.pin_key.is_empty()).then(|| t.pin_key.clone())
+                } else {
+                    t.active_order(working, (i == 0).then_some(formation))
+                }
+            })
+            .collect();
+        let mut floor = if pinned && sorted.iter().all(Option::is_none) {
+            format!("~{:020}", i64::MAX - first.created)
+        } else {
+            sorted.iter().flatten().min().cloned().unwrap_or_default()
+        };
+        for (i, t) in members.iter().enumerate() {
+            let key = sorted[i].clone().unwrap_or_else(|| {
+                for (n, item) in sorted.iter().enumerate() {
+                    if let Some(k) = item
+                        && (pinned || members[n].active_at < t.created)
+                        && k > &floor
+                    {
+                        floor.clone_from(k)
+                    }
+                }
+                floor.push('n');
+                floor.clone()
+            });
+            keys.insert(&t.id, key);
+        }
+    }
+    keys
+}
+
+#[cfg(test)]
+fn rows(shell: &Value, working: bool, now: i64) -> Vec<(Section, String)> {
+    Sidebar::from_value(shell, working, false, now).order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn t3_pinned_groups_and_snoozes_match_the_sidebar() {
+        let shell = json!({"threads":[
+          {"id":"a","group":{"id":"g","name":"Box"},"createdAt":"2026-01-01T00:00:00Z","pinnedAt":"p"},
+          {"id":"b","group":{"id":"g","name":"Box"},"createdAt":"2026-01-02T00:00:00Z","status":"running"},
+          {"id":"c","snoozedUntil":"2099-07-08T00:00:00Z","pinnedAt":"p"},
+          {"id":"d","status":"running","activeRunId":"task"},
+          {"id":"e","status":"running","pendingRuntimeRequest":{"kind":"user_input","id":"question"}},
+          {"id":"f","settledOverride":"settled","settledAt":"2026-01-01T00:00:00Z"},
+          {"id":"h","archivedAt":"prior"},
+          {"id":"hidden","lineage":{"relationshipToParent":"subagent","parentThreadId":"d"}}
+        ]});
+        use Section::*;
+        assert_eq!(
+            rows(&shell, true, 0),
+            [
+                (Pinned, "a"),
+                (Pinned, "b"),
+                (Active, "e"),
+                (Working, "d"),
+                (Snoozed, "c"),
+                (Settled, "f")
+            ]
+            .into_iter()
+            .map(|(k, id)| (k, id.to_string()))
+            .collect::<Vec<_>>()
+        );
+    }
+    #[test]
+    fn t3_manual_sort_and_wake_order() {
+        let shell = json!({"threads":[
+          {"id":"b","activeOrderKey":"bb"},{"id":"a","activeOrderKey":"aa"},
+          {"id":"z","snoozedUntil":"2099-07-08T00:00:00Z"},
+          {"id":"y","snoozedUntil":"2098-07-08T00:00:00Z"}
+        ]});
+        assert_eq!(
+            rows(&shell, false, 0)
+                .into_iter()
+                .map(|t| t.1)
+                .collect::<Vec<_>>(),
+            ["a", "b", "y", "z"]
+        );
+    }
+}

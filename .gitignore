@@ -1,0 +1,6 @@
+/target/
+/dist/
+/.worktrees/
+/.superpowers/
+*.log
+*.pdb
