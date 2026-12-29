@@ -3,7 +3,7 @@ use crate::app::ModelScope;
 use iced::widget::{column, tooltip};
 use t3::PermissionMode;
 
-fn hint(
+pub(super) fn hint(
     content: impl Into<El<'static>>,
     message: &str,
     position: tooltip::Position,

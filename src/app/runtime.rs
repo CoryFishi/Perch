@@ -107,7 +107,7 @@ impl App {
         Task::batch(tasks)
     }
     pub fn subscriptions(&self) -> Subscription<Msg> {
-        iced::event::listen_with(|event, _, _| match event {
+        let events = iced::event::listen_with(|event, _, _| match event {
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
                 ..
@@ -116,7 +116,14 @@ impl App {
             Event::Window(win::Event::CloseRequested) => Some(Msg::Quit),
             Event::Window(win::Event::Rescaled(_)) => Some(Msg::Native(Native::Reposition)),
             _ => None,
-        })
+        });
+        let playing = self.audio.track.as_ref().is_some_and(|t| t.playing);
+        if self.panel == Panel::Music && playing && self.capture.is_none() {
+            let clock = iced::time::every(Duration::from_millis(500)).map(|_| Msg::Tick);
+            Subscription::batch([events, clock])
+        } else {
+            events
+        }
     }
     pub(super) fn screenshot(&self) -> Task<Msg> {
         if self.demo

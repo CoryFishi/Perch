@@ -2,27 +2,36 @@ use super::composer::option;
 use super::*;
 use iced::widget::column;
 
-fn volume<'a>(name: &str, level: u8, cmd: impl Fn(u8) -> Command + 'a) -> El<'a> {
-    let control = slider(0..=100, level, move |value| Msg::Sound(cmd(value)))
-        .height(24)
-        .style(|_, status| {
-            let active = matches!(status, slider::Status::Dragged);
-            slider::Style {
-                rail: slider::Rail {
-                    backgrounds: (LILAC.into(), LINE.into()),
-                    width: 5.,
-                    border: Border::default().rounded(4),
+pub(super) fn track_slider<'a, T>(
+    range: std::ops::RangeInclusive<T>,
+    value: T,
+    change: impl Fn(T) -> Msg + 'a,
+) -> slider::Slider<'a, T, Msg>
+where
+    T: Copy + From<u8> + PartialOrd + Into<f64> + 'a,
+{
+    slider(range, value, change).height(24).style(|_, status| {
+        let active = matches!(status, slider::Status::Dragged);
+        slider::Style {
+            rail: slider::Rail {
+                backgrounds: (LILAC.into(), LINE.into()),
+                width: 5.,
+                border: Border::default().rounded(4),
+            },
+            handle: slider::Handle {
+                shape: slider::HandleShape::Circle {
+                    radius: if active { 7. } else { 6. },
                 },
-                handle: slider::Handle {
-                    shape: slider::HandleShape::Circle {
-                        radius: if active { 7. } else { 6. },
-                    },
-                    background: INK.into(),
-                    border_width: 0.,
-                    border_color: TRANSPARENT,
-                },
-            }
-        });
+                background: INK.into(),
+                border_width: 0.,
+                border_color: TRANSPARENT,
+            },
+        }
+    })
+}
+
+pub(super) fn volume<'a>(name: &str, level: u8, cmd: impl Fn(u8) -> Command + 'a) -> El<'a> {
+    let control = track_slider(0..=100, level, move |value| Msg::Sound(cmd(value)));
     row![
         container(line(short(name, 20), 13, INK))
             .clip(true)

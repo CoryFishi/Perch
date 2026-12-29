@@ -40,6 +40,7 @@ pub enum Panel {
     Scratch,
     Thread,
     Mixer,
+    Music,
     Settings,
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +130,10 @@ pub enum Msg {
     WrapCode,
     Audio(Arc<sound::Snapshot>),
     Sound(sound::Command),
+    /// Song key and position in milliseconds, while the slider is held.
+    Scrub(u64, u32),
+    Seek,
+    Tick,
     Floating(bool),
     Glass(window::Look),
     /// Index in `App::monitors`, or follow the mouse.
@@ -186,6 +191,12 @@ impl Review {
         answers
     }
 }
+/// Keep image handles between frames. A new handle means a new upload.
+pub struct Cover {
+    source: Arc<sound::Art>,
+    pub small: iced::widget::image::Handle,
+    pub large: iced::widget::image::Handle,
+}
 #[derive(Default)]
 pub struct App {
     pub surface: Surface,
@@ -217,6 +228,8 @@ pub struct App {
     pub error: String,
     pub alert: Option<(String, String)>,
     pub audio: Arc<sound::Snapshot>,
+    pub cover: Option<Cover>,
+    pub scrub: Option<(u64, u32)>,
     pub review: Review,
     /// Long lines in code blocks scroll sideways.
     pub unwrapped: bool,
@@ -289,6 +302,7 @@ impl App {
             ),
             Panel::Settings => (476, 564),
             Panel::Mixer => (486, 514),
+            Panel::Music => (486, 350),
             Panel::Scratch if !self.split() => (502, if self.picker.is_some() { 510 } else { 428 }),
             _ if self.split() => (800, 626),
             _ => (502, 606),
@@ -329,12 +343,11 @@ impl App {
         } else if panel != Panel::Settings {
             self.settings_from = None;
         }
-        if self.panel == Panel::Mixer && panel != Panel::Mixer {
-            self.sound_command(sound::Command::MixerVisible(false))
+        let mixes = |panel| matches!(panel, Panel::Mixer | Panel::Music);
+        if mixes(self.panel) != mixes(panel) {
+            self.sound_command(sound::Command::MixerVisible(mixes(panel)))
         }
-        if self.panel != Panel::Mixer && panel == Panel::Mixer {
-            self.sound_command(sound::Command::MixerVisible(true))
-        }
+        self.scrub = None;
         if had_thread && panel != Panel::Thread && self.settings_from != Some(Panel::Thread) {
             self.dispatch(t3::Action::Hide);
             self.invalidate_detail();
@@ -455,6 +468,20 @@ impl App {
             self.waiting = false;
             self.error = "T3 connection stopped. Restart Perch to reconnect.".into()
         }
+    }
+    pub fn set_audio(&mut self, audio: Arc<sound::Snapshot>) {
+        let art = audio.track.as_ref().and_then(|track| track.art.as_ref());
+        if self.cover.as_ref().map(|cover| &cover.source) != art {
+            let handle = |p: &sound::Picture| {
+                iced::widget::image::Handle::from_rgba(p.side, p.side, p.rgba.clone())
+            };
+            self.cover = art.map(|art| Cover {
+                source: art.clone(),
+                small: handle(&art.small),
+                large: handle(&art.large),
+            });
+        }
+        self.audio = audio;
     }
     fn sound_command(&mut self, command: sound::Command) {
         if let Some(tx) = &self.sound

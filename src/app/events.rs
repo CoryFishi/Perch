@@ -782,7 +782,7 @@ impl App {
                     self.audio_error = e.clone();
                     task = self.fade()
                 }
-                self.audio = s;
+                self.set_audio(s);
             }
             Msg::Sound(c) => {
                 if matches!(c, sound::Command::SelectOutput(_)) {
@@ -791,6 +791,24 @@ impl App {
                 self.audio_error.clear();
                 self.sound_command(c)
             }
+            Msg::Scrub(song, at) => self.scrub = Some((song, at)),
+            Msg::Seek => {
+                if let Some((song, position)) = self.scrub.take()
+                    && self.audio.track.as_ref().is_some_and(|t| t.key() == song)
+                {
+                    // Hold the new position until Spotify reports it.
+                    if let Some(track) = &mut Arc::make_mut(&mut self.audio).track {
+                        track.moved_to(position, chrono::Utc::now().timestamp_millis());
+                    }
+                    self.audio_error.clear();
+                    self.sound_command(sound::Command::Seek {
+                        track: song,
+                        position,
+                    });
+                }
+            }
+            // The update itself redraws the position.
+            Msg::Tick => {}
             Msg::Floating(value) => {
                 self.settings.floating = value;
                 self.save_settings()

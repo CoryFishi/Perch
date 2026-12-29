@@ -261,7 +261,19 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
         track: Some(audio::Track {
             title: "Afterglow".into(),
             artist: "Juniper Lane".into(),
+            album: "Slow Weather".into(),
             playing: true,
+            previous: true,
+            next: true,
+            timeline: Some(audio::Timeline {
+                position: 83_000,
+                duration: 214_000,
+                updated: chrono::Utc::now().timestamp_millis(),
+                seekable: true,
+            }),
+            shuffle: Some(true),
+            repeat: Some(audio::Repeat::Off),
+            art: Some(Arc::new(audio::Art::new(&sample_cover()))),
         }),
         mic_id: Some("m".into()),
         mic_muted: Some(false),
@@ -295,7 +307,7 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
         .collect(),
         error: None,
     };
-    app.audio = Arc::new(snapshot.clone());
+    app.set_audio(Arc::new(snapshot.clone()));
     match scene {
         "list" | "activity" => app.panel = Panel::Threads,
         "environments" | "desktop-projects" | "projects" | "filtered" => {
@@ -412,6 +424,7 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
                 app.picker = Some(Picker::Output)
             }
         }
+        "music" => app.panel = Panel::Music,
         "settings" | "agents" => {
             app.panel = Panel::Settings;
             if scene == "agents" {
@@ -448,12 +461,37 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
                 }
                 audio::Command::PlayPause => {
                     if let Some(t) = &mut snapshot.track {
-                        t.playing = !t.playing
+                        let now = chrono::Utc::now().timestamp_millis();
+                        let at = t.position(now);
+                        t.playing = !t.playing;
+                        t.moved_to(at, now);
                     }
                 }
                 audio::Command::Next => {
                     if let Some(t) = &mut snapshot.track {
-                        t.title = "Evening Light".into()
+                        t.title = "Evening Light".into();
+                        t.moved_to(0, chrono::Utc::now().timestamp_millis());
+                    }
+                }
+                audio::Command::Previous => {
+                    if let Some(t) = &mut snapshot.track {
+                        t.title = "Afterglow".into();
+                        t.moved_to(0, chrono::Utc::now().timestamp_millis());
+                    }
+                }
+                audio::Command::Seek { position, .. } => {
+                    if let Some(t) = &mut snapshot.track {
+                        t.moved_to(position, chrono::Utc::now().timestamp_millis());
+                    }
+                }
+                audio::Command::Shuffle(on) => {
+                    if let Some(t) = &mut snapshot.track {
+                        t.shuffle = Some(on)
+                    }
+                }
+                audio::Command::Repeat(mode) => {
+                    if let Some(t) = &mut snapshot.track {
+                        t.repeat = Some(mode)
                     }
                 }
                 _ => {}
@@ -587,4 +625,23 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
             }
         }
     });
+}
+
+/// A made-up cover, a low sun over dark hills.
+fn sample_cover() -> image::DynamicImage {
+    image::RgbaImage::from_fn(256, 256, |x, y| {
+        let (x, y) = (x as f32, y as f32);
+        let hill = 178. + 14. * (x / 34.).sin() + 9. * (x / 13. + 1.).cos();
+        let sun = 58. - (x - 150.).hypot(y - 132.);
+        let sky = y / 256.;
+        let [r, g, b] = if y > hill {
+            [35., 28., 58.]
+        } else if sun > 0. {
+            [255., 205., 140.]
+        } else {
+            [92. + 160. * sky, 70. + 60. * sky, 140. - 30. * sky]
+        };
+        image::Rgba([r as u8, g as u8, b as u8, 255])
+    })
+    .into()
 }

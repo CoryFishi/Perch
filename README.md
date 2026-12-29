@@ -12,7 +12,7 @@ Save **Perch.exe** in a folder you want to keep and open it. It's a portable, un
 
 Click the **bot → + New thread** or press **Ctrl + Alt + Space**. A fresh draft starts in Scratch. Use **Environment** and **Project** at the top to choose where to work. Click the model below them to pick a provider profile, then type a prompt and click **Start** or press **Enter**. **Shift + Enter** inserts a line. **Esc** closes a menu, goes back or collapses the bar. When you collapse it, Perch tries to return focus to the previous window.
 
-Use the local **T3 Code Nightly** desktop app for agent work. Sound controls run independently. To control Spotify, start playback in the Spotify desktop app.
+Use the local **T3 Code Nightly** desktop app for agent work. Sound controls run independently. To control Spotify, start playback in the Spotify desktop app. No Spotify sign-in is needed.
 
 The app runs as your regular Windows user. It installs no service or startup entry. Launching it again reveals the existing bar. Right-click its **P** in the system tray to open Scratch, Threads, Sound or Settings, hide or show the bar, or quit.
 
@@ -29,7 +29,7 @@ The app runs as your regular Windows user. It installs no service or startup ent
 | **Changes** | See saved changes from T3 checkpoints. Use the arrows on large diffs to move through pages. |
 | **Manage** | Pin, unpin, snooze, wake, settle, reopen, stop an active turn or open related threads. Stopping one turn lets the queue continue. |
 | **Open icon** | Ask T3 Code to open the selected thread. Use this for private requests and full history. |
-| **Song title** | Open Spotify. When Windows exposes a Spotify session, the bar also offers play or pause and next. |
+| **Song title** | Open [Music](docs/screens/music.png) for the album cover, seeking, previous, next, shuffle, repeat and Spotify’s volume. Play or pause and next are also on the bar. When no song is available, it opens Spotify. |
 | **Speaker** | Open Sound to switch outputs and adjust master and app volume. **Windows Sound** opens system settings. |
 | **Sound → Windows default mic** | Click the row or switch to mute or unmute the default Windows input. Green means on, a red slash means muted, and gray means unavailable. |
 
@@ -77,7 +77,7 @@ Perch moves one bar between screens and follows the mouse, no click needed. An o
 
 ### Screens from the app
 
-These examples use simulated projects, profiles, threads, music and devices. [Scratch](docs/screens/scratch.png), [Threads](docs/screens/activity.png), [Environments](docs/screens/environments.png), [Projects](docs/screens/projects.png), [Selected project](docs/screens/float-filtered.png), [Question](docs/screens/float-question.png), [Sound mixer](docs/screens/mixer.png) and [Settings](docs/screens/settings.png) show the other controls. The Windows region clips the area beside and under the Floating pill after rendering.
+These examples use simulated projects, profiles, threads, music and devices. [Scratch](docs/screens/scratch.png), [Threads](docs/screens/activity.png), [Environments](docs/screens/environments.png), [Projects](docs/screens/projects.png), [Selected project](docs/screens/float-filtered.png), [Question](docs/screens/float-question.png), [Music](docs/screens/music.png), [Sound mixer](docs/screens/mixer.png) and [Settings](docs/screens/settings.png) show the other controls. The Windows region clips the area beside and under the Floating pill after rendering.
 
 ![Floating view with a proposed edit and the available permission choices](docs/screens/float-edit.png)
 
@@ -96,7 +96,7 @@ Perch targets the local Windows installation of T3 Code Nightly. It reads the lo
 
 The sidebar shows threads and projects from the connected local profile. The environment picker also shows saved machines. Their cached projects and recent thread titles can be incomplete or out of date. Open the machine in T3 and refresh the picker to update them. Perch sends remote launches through the local T3 server, which manages the links and credentials. A failed remote launch never reroutes the prompt to this PC. If the result is uncertain, check T3 for the thread before clicking **Allow retry** and **Start**. Private filters, transient drag positions, unsent desktop drafts and each client's collapsed groups may differ. Perch shows recent text and activity. Open T3 for older history, attachments and special tools.
 
-The mic switch in Sound controls the default Windows input. An app with its own mute or a different input can behave differently. Perch never starts a microphone recording. Output selection targets the console and multimedia defaults and preserves the communications role. Some apps pin their own devices. If switching fails, use **Windows Sound**. The mixer lists Windows audio sessions on the chosen output, grouped by executable when possible. Spotify requires a desktop media session. A browser playing music is left alone.
+The mic switch in Sound controls the default Windows input. An app with its own mute or a different input can behave differently. Perch never starts a microphone recording. Output selection targets the console and multimedia defaults and preserves the communications role. Some apps pin their own devices. If switching fails, use **Windows Sound**. The mixer lists Windows audio sessions on the chosen output, grouped by executable when possible. Spotify requires a desktop media session. A browser playing music is left alone. Songs, covers and positions come from Windows and are not saved. Spotify can turn off controls, such as skipping during an ad, and Perch grays them out. Playlists, search, the queue and liked songs stay in Spotify.
 
 ## Build and verify from source
 

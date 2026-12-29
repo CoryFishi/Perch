@@ -24,6 +24,7 @@ mod detail;
 mod markdown;
 pub use markdown::ICONS;
 mod models;
+mod music;
 mod sidebar;
 
 type El<'a> = Element<'a, Msg>;
@@ -42,6 +43,7 @@ const PLATE: Color = iced::color!(0x22232c);
 const TINT: Color = iced::color!(0x312b44);
 const WARN: Color = iced::color!(0x372c21);
 const ERROR: Color = iced::color!(0x382129);
+const SPOTIFY: Color = iced::color!(0x1b362f);
 const TRANSPARENT: Color = Color::TRANSPARENT;
 const HEAVY: Font = Font {
     weight: iced::font::Weight::Semibold,
@@ -305,7 +307,7 @@ impl App {
         r = r.push(container(divider()).padding([0, 6]));
         let track: El<'_> = if let Some(track) = &self.audio.track {
             row![
-                fill(icon("note", 17, GREEN), iced::color!(0x1b362f), 7).center(29),
+                self.cover(false, 29),
                 container(column![
                     line(short(&track.title, 24), 12, INK).font(HEAVY),
                     line(short(&track.artist, 26), 11, SOFT),
@@ -322,8 +324,13 @@ impl App {
                 .spacing(8)
                 .into()
         };
+        let song = match (&self.audio.track, self.panel) {
+            (_, Panel::Music) => Msg::Close,
+            (Some(_), _) => Msg::Panel(Panel::Music),
+            (None, _) => Msg::Sound(Command::OpenSpotify),
+        };
         r = r.push(
-            btn(track, Some(Msg::Sound(Command::OpenSpotify)), TRANSPARENT)
+            btn(track, Some(song), TRANSPARENT)
                 .width(Fill)
                 .padding([2, 5]),
         );
@@ -334,7 +341,11 @@ impl App {
                     INK,
                     Some(Msg::Sound(Command::PlayPause)),
                 ))
-                .push(glyph("skip", SOFT, Some(Msg::Sound(Command::Next))));
+                .push(glyph(
+                    "skip",
+                    if track.next { SOFT } else { MUTED },
+                    track.next.then_some(Msg::Sound(Command::Next)),
+                ));
         } else {
             r = r.push(glyph("plus", LILAC, Some(Msg::Panel(Panel::Scratch))))
         }
@@ -440,6 +451,7 @@ impl App {
                 Panel::Scratch => self.scratch(),
                 Panel::Thread => self.thread(),
                 Panel::Mixer => self.mixer(),
+                Panel::Music => self.music(),
                 Panel::Settings => self.preferences(),
                 Panel::Compact => return gap(0).into(),
             }

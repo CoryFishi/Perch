@@ -1,6 +1,7 @@
 //! Windows audio and Spotify. Only data and commands cross the worker boundary.
-use std::sync::OnceLock;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::{
     PlaySoundA, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_NOSTOP, SND_SYSTEM,
@@ -8,10 +9,12 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::core::PCSTR;
 
+mod art;
 mod audio;
 mod launch;
 mod policy;
 mod spotify;
+pub use art::{Art, Picture};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Snapshot {
@@ -45,6 +48,13 @@ impl Snapshot {
             level,
         })
     }
+
+    /// Spotify's own level in the Windows mixer, when it has an audio session.
+    pub fn spotify_volume(&self) -> Option<&AppVolume> {
+        self.apps
+            .iter()
+            .find(|app| app.name.eq_ignore_ascii_case("Spotify"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,11 +71,73 @@ pub struct AppVolume {
     pub level: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Track {
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub playing: bool,
+    pub previous: bool,
+    pub next: bool,
+    pub timeline: Option<Timeline>,
+    /// None when Spotify does not allow a change, as during an ad.
+    pub shuffle: Option<bool>,
+    pub repeat: Option<Repeat>,
+    pub art: Option<Arc<Art>>,
+}
+
+impl Track {
+    /// Ties a seek to the song it was made on.
+    pub fn key(&self) -> u64 {
+        let mut hash = DefaultHasher::new();
+        (&self.title, &self.artist, &self.album).hash(&mut hash);
+        hash.finish()
+    }
+
+    /// Spotify reports its position every few seconds. Estimate the time since.
+    pub fn position(&self, now: i64) -> u32 {
+        let Some(line) = self.timeline else { return 0 };
+        let since = if self.playing {
+            now.saturating_sub(line.updated).max(0)
+        } else {
+            0
+        };
+        (i64::from(line.position).saturating_add(since)).min(line.duration.into()) as u32
+    }
+
+    pub fn moved_to(&mut self, position: u32, now: i64) {
+        if let Some(line) = &mut self.timeline {
+            line.position = position.min(line.duration);
+            line.updated = if self.playing { now } else { 0 };
+        }
+    }
+}
+
+/// Milliseconds. `updated` is Unix time, or zero while paused so that an
+/// unchanged position does not count as news.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeline {
+    pub position: u32,
+    pub duration: u32,
+    pub updated: i64,
+    pub seekable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Repeat {
+    Off,
+    All,
+    One,
+}
+
+impl Repeat {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +156,13 @@ pub enum Command {
     },
     PlayPause,
     Next,
+    Previous,
+    Seek {
+        track: u64,
+        position: u32,
+    },
+    Shuffle(bool),
+    Repeat(Repeat),
     OpenSpotify,
     OpenSoundSettings,
     Chime,
@@ -224,8 +303,25 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
                     .set_mic(&command, &snapshot)
                     .ok_or("Check the default microphone and try again.")
             }
-            Command::PlayPause | Command::Next => {
-                let result = spotify.control(command == Command::Next);
+            Command::Seek { position, .. } => {
+                let result = spotify.control(&command);
+                if result.is_some()
+                    && let Some(track) = &mut snapshot.track
+                {
+                    // Spotify can report the old position for a moment.
+                    track.moved_to(position, chrono::Utc::now().timestamp_millis());
+                    next_media = Instant::now() + Duration::from_millis(750);
+                } else {
+                    next_media = now;
+                }
+                result.ok_or("Spotify couldn’t move to that position.")
+            }
+            Command::PlayPause
+            | Command::Next
+            | Command::Previous
+            | Command::Shuffle(_)
+            | Command::Repeat(_) => {
+                let result = spotify.control(&command);
                 // The transport can acknowledge an action before the title changes.
                 snapshot.track = spotify.read();
                 next_media = Instant::now() + Duration::from_millis(250);
@@ -307,6 +403,29 @@ fn cue_wave() -> Vec<u8> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn position_advances_only_while_playing_and_stops_at_the_end() {
+        let mut track = Track {
+            playing: true,
+            timeline: Some(Timeline {
+                position: 10_000,
+                duration: 30_000,
+                updated: 1_000_000,
+                seekable: true,
+            }),
+            ..Track::default()
+        };
+        assert_eq!(track.position(1_002_500), 12_500);
+        assert_eq!(track.position(999_000), 10_000);
+        assert_eq!(track.position(9_000_000), 30_000);
+        track.playing = false;
+        assert_eq!(track.position(1_002_500), 10_000);
+        track.moved_to(90_000, 1_002_500);
+        assert_eq!(track.position(2_000_000), 30_000);
+        track.timeline = None;
+        assert_eq!(track.position(1_002_500), 0);
+    }
 
     #[test]
     fn drag_coalescing_preserves_order_across_devices_and_actions() {

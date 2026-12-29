@@ -715,6 +715,8 @@ fn native_rendered_panels() {
         ("float-edit", 800, 626),
         ("float-question", 800, 626),
         ("mixer", 486, 514),
+        ("music", 486, 350),
+        ("float-music", 486, 350),
         ("settings", 476, 564),
     ] {
         let path = format!("target/test-perch-{scene}.png");

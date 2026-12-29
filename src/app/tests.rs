@@ -1542,3 +1542,80 @@ fn chat_links_and_code_buttons_respond_to_clicks() {
     act(&mut a, Msg::Linked(Err("missing")));
     assert_eq!(a.error, "missing");
 }
+
+fn playing(title: &str) -> sound::Track {
+    sound::Track {
+        title: title.into(),
+        playing: false,
+        previous: true,
+        next: true,
+        timeline: Some(sound::Timeline {
+            position: 10_000,
+            duration: 200_000,
+            updated: 0,
+            seekable: true,
+        }),
+        ..Default::default()
+    }
+}
+#[test]
+fn song_opens_music_and_an_absent_song_opens_spotify() {
+    let mut a = test_app();
+    assert!(matches!(
+        click_messages(&a, 200, 23)[..],
+        [Msg::Sound(sound::Command::OpenSpotify)]
+    ));
+    a.set_audio(Arc::new(sound::Snapshot {
+        track: Some(playing("One")),
+        ..Default::default()
+    }));
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.sound = Some(tx);
+    click_app(&mut a, 200, 23);
+    assert_eq!(a.panel, Panel::Music);
+    act(&mut a, Msg::Panel(Panel::Mixer));
+    act(&mut a, Msg::Panel(Panel::Music));
+    click_app(&mut a, 200, 23);
+    assert_eq!(a.panel, Panel::Compact);
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [
+            sound::Command::MixerVisible(true),
+            sound::Command::MixerVisible(false)
+        ]
+    );
+}
+#[test]
+fn seek_is_sent_once_on_release_and_never_to_the_next_song() {
+    let mut a = test_app();
+    let song = playing("One");
+    let key = song.key();
+    let snapshot = |track| {
+        Arc::new(sound::Snapshot {
+            track: Some(track),
+            ..Default::default()
+        })
+    };
+    a.set_audio(snapshot(song));
+    a.panel = Panel::Music;
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.sound = Some(tx);
+    act(&mut a, Msg::Scrub(key, 40_000));
+    act(&mut a, Msg::Scrub(key, 90_000));
+    assert!(rx.try_recv().is_err());
+    act(&mut a, Msg::Seek);
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [sound::Command::Seek {
+            track: key,
+            position: 90_000
+        }]
+    );
+    assert_eq!(a.audio.track.as_ref().unwrap().position(0), 90_000);
+    act(&mut a, Msg::Seek);
+    act(&mut a, Msg::Scrub(key, 50_000));
+    act(&mut a, Msg::Audio(snapshot(playing("Two"))));
+    act(&mut a, Msg::Seek);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(a.audio.track.as_ref().unwrap().position(0), 10_000);
+}

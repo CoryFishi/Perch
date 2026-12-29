@@ -60,6 +60,22 @@ const PATHS: &[(&str, &str)] = &[
         "M4 4q0-1.5 1.5-.7L17 11q1.2 1 0 2L5.5 20.7Q4 21.5 4 20ZM18 4h3v16h-3Z",
     ),
     (
+        "prev",
+        "M20 4q0-1.5-1.5-.7L7 11q-1.2 1 0 2l11.5 7.7Q20 21.5 20 20ZM6 4H3v16h3Z",
+    ),
+    (
+        "shuffle",
+        "M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5",
+    ),
+    (
+        "repeat",
+        "M17 1l4 4-4 4M3 11V9a4 4 0 0 1 4-4h14M7 23l-4-4 4-4M21 13v2a4 4 0 0 1-4 4H3",
+    ),
+    (
+        "repeat-one",
+        "M17 1l4 4-4 4M3 11V9a4 4 0 0 1 4-4h14M7 23l-4-4 4-4M21 13v2a4 4 0 0 1-4 4H3M10.8 10.4l1.7-1.2v5.6",
+    ),
+    (
         "pin",
         "M14 3l7 7-3 .5-4.5 4.5.5 4-9-9 4 .5L13.5 6zM9.5 14.5 3 21",
     ),
@@ -149,7 +165,7 @@ const PATHS: &[(&str, &str)] = &[
 pub(super) fn icon(name: &str, size: u32, color: Color) -> El<'static> {
     static HANDLES: OnceLock<HashMap<&str, svg::Handle>> = OnceLock::new();
     let handles=HANDLES.get_or_init(||PATHS.iter().map(|&(key,d)|{
-        let solid=matches!(key,"play"|"pause"|"skip"|"dot"|"stop"|"star");
+        let solid=matches!(key,"play"|"pause"|"skip"|"prev"|"dot"|"stop"|"star");
         let weight=if key=="dots"{3.5}else{1.8};
         let fill=if solid{"white"}else{"none"};
         let data=format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><path stroke="white" fill="{fill}" stroke-width="{weight}" stroke-linecap="round" stroke-linejoin="round" d="{d}"/></svg>"#);
