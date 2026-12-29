@@ -2,9 +2,11 @@ use std::collections::HashMap;
 mod detail;
 mod sidebar;
 pub use detail::*;
+#[cfg(test)]
+mod integration;
 mod transport;
 mod worker;
-pub use transport::home;
+pub use transport::{can_connect, desktop, home, local_port};
 pub use worker::*;
 mod actions;
 pub use actions::*;

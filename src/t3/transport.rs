@@ -33,12 +33,28 @@ pub fn desktop() -> Option<PathBuf> {
     .map(|f| dir.join(f))
     .find(|p| p.is_file())
 }
-pub fn start_desktop() -> Result<()> {
+fn thread_link(environment: &str, id: &str) -> Result<String> {
+    ensure!(
+        valid_id(environment) && valid_id(id),
+        "Open this thread from T3 Code."
+    );
+    Ok(format!("t3code://threads/{environment}/{id}"))
+}
+
+pub(super) fn local_thread_link(base: &Path, id: &str) -> Result<String> {
+    let environment = std::fs::read_to_string(base.join("userdata/environment-id"))
+        .context("T3's local environment ID is unavailable.")?;
+    thread_link(environment.trim(), id)
+}
+
+pub(super) fn start_desktop(link: Option<&str>) -> Result<()> {
     let exe =
         desktop().context("Open T3 Code to continue. Its Windows app could not be located.")?;
-    Command::new(exe)
-        .spawn()
-        .context("Unable to open T3 Code.")?;
+    let mut cmd = Command::new(exe);
+    if let Some(url) = link {
+        cmd.arg(url);
+    }
+    cmd.spawn().context("Unable to open T3 Code.")?;
     Ok(())
 }
 
@@ -118,6 +134,13 @@ pub fn can_connect(base: &Path) -> bool {
     .is_ok()
 }
 
+// Nightly also sends a metadata-only snapshot when it resolves repository
+// identities. Its rows and sequence are not authoritative. Perch does not
+// use that metadata, so it must leave both the cursor and the alert baseline alone.
+fn is_shell_event(event: &Value) -> bool {
+    event["kind"] != "snapshot" || event.get("resolvedRepositoryIdentityRoots").is_none()
+}
+
 pub struct Link {
     origin: String,
     bearer: String,
@@ -173,7 +196,7 @@ impl Link {
             generation: super::actions::uid(),
         })
     }
-    fn get(&self, path: &str) -> Result<Value> {
+    pub(super) fn get(&self, path: &str) -> Result<Value> {
         let mut r = self
             .http
             .get(format!("{}{}", self.origin, path))
@@ -205,16 +228,30 @@ impl Link {
         );
         Ok(s)
     }
-    pub fn detail(&self, id: &str) -> Result<super::Detail> {
+    pub fn detail(&mut self, id: &str) -> Result<super::Detail> {
         ensure!(valid_id(id), "Invalid T3 thread reference.");
         let raw = self.get(&format!(
             "/api/orchestration/threads/{id}/bounded?deferWork=1"
         ))?;
         let mut detail = super::Detail::parse(&raw);
+        ensure!(detail.id == id, "T3 returned a different thread.");
         for r in &mut detail.requests {
             r.connection.clone_from(&self.generation);
+            if let Some(edit) = &mut r.edit
+                && edit.diff.is_empty()
+            {
+                let item = self.call(
+                    "orchestration.getTurnItem",
+                    json!({"threadId":id,"itemId":edit.id}),
+                );
+                if !item.is_ok_and(|reply| edit.fill(&reply["item"])) {
+                    r.active = false;
+                    r.warning =
+                        "The proposed edit changed or could not be loaded. Review it in T3.".into();
+                }
+                super::Detail::check_edit(r);
+            }
         }
-        ensure!(detail.id == id, "T3 returned a different thread.");
         Ok(detail)
     }
     fn write(&mut self, v: Value) -> Result<()> {
@@ -281,8 +318,12 @@ impl Link {
             Some("Ping") => self.write(json!({"_tag":"Pong"}))?,
             Some("Chunk") => {
                 if msg["requestId"] == self.subscription {
-                    self.events
-                        .extend(super::array(&msg["values"]).iter().cloned());
+                    self.events.extend(
+                        super::array(&msg["values"])
+                            .iter()
+                            .filter(|v| is_shell_event(v))
+                            .cloned(),
+                    );
                 }
                 self.write(json!({"_tag":"Ack","requestId":msg["requestId"]}))?;
             }
@@ -343,12 +384,36 @@ pub fn valid_id(id: &str) -> bool {
 mod tests {
     use super::*;
     #[test]
-    #[ignore = "needs a running isolated T3 profile"]
+    fn desktop_link_is_bound_to_a_local_environment_and_contains_no_prompt() {
+        assert_eq!(
+            thread_link("env-10", "thread_2").unwrap(),
+            "t3code://threads/env-10/thread_2"
+        );
+        for input in ["", "../x", "x?prompt=launch", "a#b", "a b", "%2f", "x/new"] {
+            assert!(thread_link("env", input).is_err());
+            assert!(thread_link(input, "thread").is_err());
+        }
+    }
+    #[test]
+    fn repository_enrichment_never_supersedes_thread_updates() {
+        let refresh = json!({"kind":"snapshot","resolvedRepositoryIdentityRoots":[],
+            "snapshot":{"snapshotSequence":9,"threads":[],"projects":[]}});
+        assert!(!is_shell_event(&refresh));
+        assert!(is_shell_event(
+            &json!({"kind":"snapshot","snapshot":refresh["snapshot"]})
+        ));
+        assert!(is_shell_event(
+            &json!({"kind":"thread.updated","sequence":9})
+        ));
+    }
+    #[test]
+    #[ignore = "creates an isolated T3 profile with the installed Nightly server"]
     fn t3_isolated_contract() {
-        let profile = PathBuf::from(std::env::var_os("PERCH_TEST_HOME").unwrap());
+        let run = crate::t3::integration::Isolated::start().unwrap();
+        let profile = run.base.clone();
         assert_ne!(
             profile.canonicalize().unwrap(),
-            home().canonicalize().unwrap()
+            home().canonicalize().unwrap_or_default()
         );
         assert!(profile.join("perch-test-only").is_file());
         let mut link = Link::connect(&profile, false).unwrap();

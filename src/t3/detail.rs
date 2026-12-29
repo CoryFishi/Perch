@@ -20,12 +20,94 @@ pub struct Chat {
     pub text: String,
     pub streaming: bool,
 }
+// The bounded projection can omit a pending edit's patch. Its native
+// reference joins the approval to the corresponding file tool in this turn.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProposedEdit {
+    pub id: String,
+    pub file: String,
+    pub diff: String,
+    key: Value,
+}
+fn edit_text(item: &Value) -> String {
+    if let Some(patch) = item["diffStr"].as_str().filter(|s| !s.is_empty()) {
+        return patch.to_owned();
+    }
+    let old = item["oldStr"].as_str();
+    let new = item["newStr"].as_str();
+    if old.is_none() && item["operation"] != "create"
+        || new.is_none() && item["operation"] != "delete"
+    {
+        return String::new();
+    }
+    let mut patch = String::new();
+    for (prefix, body) in [('-', old), ('+', new)] {
+        for line in body.unwrap_or_default().lines() {
+            patch.push(prefix);
+            patch.push_str(line);
+            patch.push('\n');
+        }
+    }
+    patch
+}
+impl ProposedEdit {
+    fn identity(item: &Value) -> Value {
+        json!([
+            item["threadId"],
+            item["runId"],
+            item["providerTurnId"],
+            item["nativeItemRef"],
+            item["id"],
+            item["type"],
+            item["fileName"],
+            item["changes"]
+        ])
+    }
+    pub(super) fn fill(&mut self, item: &Value) -> bool {
+        if self.key != Self::identity(item) {
+            return false;
+        }
+        self.diff = edit_text(item);
+        true
+    }
+    fn matching(items: &[Value], request: &Value, thread: &str) -> Option<Self> {
+        if request["threadId"] != thread || !request["runId"].is_string() {
+            return None;
+        }
+        let native = &request["nativeItemRef"];
+        let mut matched = items.iter().filter(|f| {
+            f["type"] == "file_change"
+                && f["threadId"] == thread
+                && f["runId"] == request["runId"]
+                && f["providerTurnId"] == request["providerTurnId"]
+                && f["id"].is_string()
+                && (request["parentItemId"] == f["id"]
+                    || (native["strength"] == "strong"
+                        && !text(&native["nativeId"]).is_empty()
+                        && f["nativeItemRef"] == *native))
+        });
+        let file = matched.next()?;
+        if matched.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            id: text(&file["id"]).into(),
+            file: text(&file["fileName"]).into(),
+            key: Self::identity(file),
+            diff: edit_text(file),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Request {
+    pub edit: Option<ProposedEdit>,
     pub connection: String,
     pub origin: Value,
     pub app_name: String,
     pub supports_feedback: bool,
+    pub dismissible: bool,
+    pub extra: String,
     pub id: String,
     pub thread: String,
     pub kind: String,
@@ -68,7 +150,55 @@ pub type Answers = BTreeMap<String, Vec<String>>;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Response {
     Decide(String),
+    Feedback(String),
+    Dismiss,
     Answers(Answers),
+}
+
+fn readable(s: &str) -> bool {
+    !s.trim().is_empty()
+        && !s.trim_end().ends_with("[truncated]")
+        && s.len() <= 160_000
+        && !s.chars().any(|c| {
+            matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+                || c.is_control() && !matches!(c, '\t' | '\n' | '\r')
+        })
+}
+
+fn permission_details(item: &Value) -> Option<String> {
+    let mut details = vec![];
+    match &item["fullAccessOverride"] {
+        Value::Null => {}
+        v if v == "ask_rule" => {
+            details.push("An ask rule requires approval even in full access mode.".to_string())
+        }
+        v if v == "provider_check" => {
+            details.push("The provider requires this check even in full access mode.".to_string())
+        }
+        _ => return None,
+    };
+    let hooks = &item["pushHooks"];
+    if !hooks.is_null() {
+        let branch = hooks["branch"].as_str()?;
+        details.push(format!("Push hooks on branch {branch}"));
+        for f in hooks["files"].as_array()? {
+            let name = f.as_str()?;
+            if !readable(name) {
+                return None;
+            }
+            details.push(format!("Hook file  ·  {name}"))
+        }
+        for c in hooks["commands"].as_array()? {
+            let name = c["name"].as_str()?;
+            let cmd = c["command"].as_str()?;
+            if !readable(cmd) || !readable(name) {
+                return None;
+            }
+            details.push(format!("{name}\n{cmd}"))
+        }
+    }
+    let result = details.join("\n");
+    (result.is_empty() || readable(&result)).then_some(result)
 }
 
 impl Detail {
@@ -83,7 +213,7 @@ impl Detail {
             id: text(&row["id"]).into(),
             cwd: text(&row["worktreePath"]).into(),
             has_more: v["hasMoreHistory"] == true,
-            last_turn: v["latestLocalTurnOrdinal"].as_u64().unwrap_or_default(),
+
             ..Default::default()
         };
         let messages = array(&raw["messages"]);
@@ -123,6 +253,11 @@ impl Detail {
             d.activity = title.replace('_', " ").chars().take(130).collect();
         }
         for c in array(&raw["checkpoints"]) {
+            // latestLocalTurnOrdinal numbers individual items. The diff API
+            // instead expects the app run count on a saved checkpoint.
+            if c["status"] != "ready" {
+                continue;
+            }
             d.last_turn = d.last_turn.max(c["appRunOrdinal"].as_u64().unwrap_or(0));
             for file in array(&c["files"]) {
                 let name = file["path"]
@@ -140,6 +275,18 @@ impl Detail {
                 .iter()
                 .filter(|i| i["type"] == "file_change")
                 .filter_map(|i| i["fileName"].as_str().map(str::to_string)),
+        );
+        d.files.extend(
+            items
+                .iter()
+                .filter(|i| i["type"] == "file_change")
+                .flat_map(|i| array(&i["changes"]))
+                .filter_map(|f| {
+                    f["path"]
+                        .as_str()
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                }),
         );
         d.files.sort();
         d.files.dedup();
@@ -171,10 +318,19 @@ impl Detail {
                     row["providerInstanceId"],
                     row["handoff"],
                     item["options"],
-                    raw_request["createdAt"]
+                    raw_request["createdAt"],
+                    item["pushHooks"],
+                    item["fullAccessOverride"],
+                    item["requestKind"],
+                    item["nativeItemRef"],
+                    item["runId"],
+                    raw_request["nodeId"],
+                    raw_request["providerTurnId"]
                 ]),
                 app_name: text(&item["appName"]).into(),
                 supports_feedback: cap["supportsFeedback"] == true,
+                dismissible: question
+                    && (cap["type"] == "message" || item["responseMode"] == "message"),
                 thread: d.id.clone(),
                 id: id.to_string(),
                 kind: kind.into(),
@@ -218,10 +374,13 @@ impl Detail {
                             && !q.id.starts_with("secret:")
                     });
             } else {
+                if kind == "file-change" {
+                    r.edit = ProposedEdit::matching(items, item, &d.id);
+                }
                 r.options = if item["options"].is_null() {
                     [
                         ("decline", "Decline", ""),
-                        ("accept", "Approve once", ""),
+                        ("accept", "Approve", ""),
                         ("acceptForSession", "Always allow this session", "session"),
                         ("cancel", "Cancel", ""),
                     ]
@@ -255,20 +414,26 @@ impl Detail {
                         })
                         .collect()
                 };
-                let special = !item["pushHooks"].is_null() || !item["fullAccessOverride"].is_null();
-                let incomplete = r.prompt.is_empty()
-                    || r.prompt.ends_with("[truncated]")
-                    || r.prompt.len() > 160_000
-                    || r.prompt.chars().any(|c| {
-                        matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-                            || (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                let extra = permission_details(item);
+                let choices_ok = !r.options.is_empty()
+                    && r.options.iter().all(|opt| {
+                        matches!(
+                            opt.id.as_str(),
+                            "decline" | "cancel" | "accept" | "acceptForSession" | "acceptAlways"
+                        ) && readable(&opt.label)
+                            && (opt.warning.is_empty() || readable(&opt.warning))
                     });
-                if special {
-                    r.warning =
-                        "This request has additional permission details. Review it in T3.".into()
-                }
-                r.active =
-                    !special && !incomplete && cap["type"] == "live" && !r.options.is_empty();
+                r.active = extra.is_some()
+                    && readable(&r.prompt)
+                    && (r.reason.is_empty() || readable(&r.reason))
+                    && cap["type"] == "live"
+                    && choices_ok
+                    && matches!(
+                        kind,
+                        "command" | "file-read" | "file-change" | "mcp-elicitation" | "permission"
+                    )
+                    && (item["requestKind"].is_null() || item["requestKind"] == kind);
+                r.extra = extra.unwrap_or_default();
             }
             if cap["type"] == "live" && r.session.is_empty()
                 || matches!(text(&row["handoff"]["state"]), "departing" | "departed")
@@ -278,9 +443,19 @@ impl Detail {
             if !r.active && r.warning.is_empty() {
                 r.warning="Open T3 to review this request. Its full details or live response are unavailable.".into()
             }
+            Self::check_edit(&mut r);
             d.requests.push(r);
         }
         d
+    }
+    pub(super) fn check_edit(r: &mut Request) {
+        if let Some(edit) = &r.edit
+            && !edit.diff.is_empty()
+            && !readable(&edit.diff)
+        {
+            r.active = false;
+            r.warning = "This patch needs a full review in T3.".into();
+        }
     }
     // Re-read the request just before answering. Equality includes the session, prompt, and exact choices.
     pub fn reply(&self, r: &Request, response: &Response) -> anyhow::Result<Value> {
@@ -290,6 +465,24 @@ impl Detail {
         );
         let mut out = json!({"type":"runtime-request.respond","threadId":self.id,"requestId":r.id});
         match response {
+            Response::Dismiss => {
+                anyhow::ensure!(
+                    r.kind == "user_input" && r.dismissible,
+                    "This question cannot be dismissed."
+                );
+                out["type"] = json!("thread.user-input.dismiss");
+            }
+            Response::Feedback(message) => {
+                anyhow::ensure!(
+                    r.supports_feedback
+                        && r.kind != "user_input"
+                        && !message.trim().is_empty()
+                        && r.options.iter().any(|d| d.id == "decline"),
+                    "Feedback is unavailable for this request."
+                );
+                out["decision"] = json!("decline");
+                out["feedback"] = json!(message.trim());
+            }
             Response::Decide(decision) => {
                 anyhow::ensure!(
                     r.kind != "user_input" && r.options.iter().any(|d| d.id == *decision),
@@ -349,6 +542,122 @@ mod tests {
            "turnItems":[{"type":"approval_request","requestId":"x","prompt":"cargo test","options":[{"decision":"accept","label":"Allow once"},{"decision":"acceptForSession","label":"Allow session","scope":"session"}]}],
            "messages":[{"role":"user","text":"Test my changes"}]
         }})
+    }
+    #[test]
+    fn t3_approval_preserves_hook_commands_and_full_access_reason() {
+        let mut v = fixture();
+        let info = json!({"branch":"review","files":[".git/hooks/pre-push"],"commands":[{"name":"verify","command":"cargo check"}]});
+        let item = &mut v["projection"]["turnItems"][0];
+        item["pushHooks"] = info;
+        item["fullAccessOverride"] = json!("ask_rule");
+        item["options"] = json!([{"decision":"acceptAlways","label":"Remember","scope":"project","warning":"Applies to matching actions"}]);
+        let d = Detail::parse(&v);
+        let r = &d.requests[0];
+        assert!(r.active);
+        assert!(
+            r.extra.contains("cargo check")
+                && r.extra.contains("review")
+                && r.extra.contains("pre-push")
+        );
+        assert!(r.extra.contains("ask rule"));
+        assert_eq!(
+            d.reply(r, &Response::Decide("acceptAlways".into()))
+                .unwrap()["decision"],
+            "acceptAlways"
+        );
+        v["projection"]["turnItems"][0]["pushHooks"]["commands"][0]["command"] = json!("cargo fmt");
+        assert!(
+            Detail::parse(&v)
+                .reply(r, &Response::Decide("acceptAlways".into()))
+                .is_err()
+        );
+        v["projection"]["turnItems"][0]["fullAccessOverride"] = json!("unknown_future_rule");
+        assert!(!Detail::parse(&v).requests[0].active);
+    }
+    #[test]
+    fn t3_decline_feedback_is_only_sent_when_offered() {
+        let mut v = fixture();
+        v["projection"]["turnItems"][0]["options"] =
+            json!([{"decision":"decline","label":"Decline"}]);
+        let d = Detail::parse(&v);
+        let feedback = Response::Feedback("Please run only the unit suite.".into());
+        assert!(d.reply(&d.requests[0], &feedback).is_err());
+        v["projection"]["runtimeRequests"][0]["responseCapability"]["supportsFeedback"] =
+            json!(true);
+        let d = Detail::parse(&v);
+        let packet = d.reply(&d.requests[0], &feedback).unwrap();
+        assert_eq!(packet["decision"], "decline");
+        assert_eq!(packet["feedback"], "Please run only the unit suite.");
+    }
+    #[test]
+    fn t3_only_message_questions_can_be_dismissed() {
+        let mut v = fixture();
+        v["projection"]["runtimeRequests"][0]["kind"] = json!("user_input");
+        v["projection"]["turnItems"] = json!([{"type":"user_input_request","requestId":"x","questions":[{"question":"Where?","id":"where"}]}]);
+        let d = Detail::parse(&v);
+        assert!(d.reply(&d.requests[0], &Response::Dismiss).is_err());
+        v["projection"]["runtimeRequests"][0]["responseCapability"] = json!({"type":"message"});
+        let d = Detail::parse(&v);
+        assert_eq!(
+            d.reply(&d.requests[0], &Response::Dismiss).unwrap()["type"],
+            "thread.user-input.dismiss"
+        );
+    }
+    #[test]
+    fn t3_proposed_patch_is_tied_to_the_request_and_invalidates_on_change() {
+        let mut v = fixture();
+        v["projection"]["runtimeRequests"][0]["kind"] = json!("file-change");
+        let mut card = v["projection"]["turnItems"][0].clone();
+        card["requestKind"] = json!("file-change");
+        card["threadId"] = json!("one");
+        card["runId"] = json!("turn");
+        card["providerTurnId"] = json!("native-turn");
+        card["nativeItemRef"] = json!({"nativeId":"edit","driver":"codex","strength":"strong"});
+        let edit = json!({"type":"file_change","id":"file","threadId":"one","runId":"turn",
+            "providerTurnId":"native-turn","nativeItemRef":card["nativeItemRef"],
+            "fileName":"src/a.rs","changes":[{"path":"src/a.rs"},{"path":"src/b.rs"}],
+            "diffStr":"@@ -1 +1 @@\n-old\n+new"});
+        let mut other = edit.clone();
+        other["runId"] = json!("earlier");
+        other["diffStr"] = json!("wrong turn");
+        v["projection"]["turnItems"] = json!([edit, other.clone(), card.clone()]);
+        let before = Detail::parse(&v);
+        let r = &before.requests[0];
+        assert!(r.edit.as_ref().unwrap().diff.contains("+new"));
+        assert_eq!(before.files, ["src/a.rs", "src/b.rs"]);
+        v["projection"]["turnItems"][0]["diffStr"] = json!("-old\n+changed");
+        assert!(
+            Detail::parse(&v)
+                .reply(r, &Response::Decide("accept".into()))
+                .is_err()
+        );
+        v["projection"]["turnItems"] = json!([other, card]);
+        assert!(Detail::parse(&v).requests[0].edit.is_none());
+    }
+    #[test]
+    fn t3_file_replacements_preserve_empty_lines_and_never_invent_missing_content() {
+        assert_eq!(
+            edit_text(&json!({"oldStr":"old\n\ntext","newStr":"new"})),
+            "-old\n-\n-text\n+new\n"
+        );
+        assert!(edit_text(&json!({"newStr":"after"})).is_empty());
+        assert_eq!(
+            edit_text(&json!({"operation":"create","newStr":"new"})),
+            "+new\n"
+        );
+        assert_eq!(
+            edit_text(&json!({"operation":"delete","oldStr":"removed"})),
+            "-removed\n"
+        );
+    }
+    #[test]
+    fn t3_diff_uses_ready_run_checkpoint_not_turn_item_ordinal() {
+        let d = Detail::parse(&json!({"latestLocalTurnOrdinal":1_000_006,"projection":{
+            "thread":{"id":"t"},"checkpoints":[{"status":"ready","appRunOrdinal":1,"files":[{"path":"src/main.rs"}]},
+            {"status":"pending","appRunOrdinal":2,"files":[]}]
+        }}));
+        assert_eq!(d.last_turn, 1);
+        assert_eq!(d.files, ["src/main.rs"])
     }
     #[test]
     fn t3_decision_cannot_cross_environments_or_sessions() {

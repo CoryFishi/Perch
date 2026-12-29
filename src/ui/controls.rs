@@ -1,0 +1,288 @@
+use super::composer::option;
+use super::*;
+use iced::widget::column;
+
+fn volume<'a>(name: &str, level: u8, cmd: impl Fn(u8) -> Command + 'a) -> El<'a> {
+    let control = slider(0..=100, level, move |value| Msg::Sound(cmd(value)))
+        .height(24)
+        .style(|_, status| {
+            let active = matches!(status, slider::Status::Dragged);
+            slider::Style {
+                rail: slider::Rail {
+                    backgrounds: (LILAC.into(), LINE.into()),
+                    width: 5.,
+                    border: Border::default().rounded(4),
+                },
+                handle: slider::Handle {
+                    shape: slider::HandleShape::Circle {
+                        radius: if active { 7. } else { 6. },
+                    },
+                    background: INK.into(),
+                    border_width: 0.,
+                    border_color: TRANSPARENT,
+                },
+            }
+        });
+    row![
+        container(line(short(name, 20), 13, INK))
+            .clip(true)
+            .width(135),
+        control,
+        label(format!("{level}%"), 12, SOFT)
+            .width(40)
+            .align_x(iced::Right)
+    ]
+    .spacing(10)
+    .align_y(Center)
+    .padding([3, 5])
+    .into()
+}
+impl App {
+    pub(super) fn mixer(&self) -> El<'_> {
+        let data = &self.audio;
+        let settings = action(
+            "open",
+            "Windows Sound",
+            Msg::Sound(Command::OpenSoundSettings),
+            PLATE,
+            SOFT,
+        );
+        if self.picker == Some(Picker::Output) {
+            let mut list = Column::new().spacing(5);
+            for out in &data.outputs {
+                list = list.push(option(
+                    &out.name,
+                    if out.selected { "Default output" } else { "" },
+                    out.selected,
+                    Msg::Sound(Command::SelectOutput(out.id.clone())),
+                ))
+            }
+            let options=column![header("Output device",Msg::Picker(None),Some(settings)),label("Changes the Windows default. Apps with a fixed output may stay on their current device.",12,SOFT),scroll(list,"devices")].spacing(13);
+            return container(options)
+                .height(Fill)
+                .width(Fill)
+                .padding(17)
+                .into();
+        }
+        let head = header("Sound", Msg::Close, Some(settings));
+        let selected = data.outputs.iter().find(|o| o.selected);
+        let icon_name = if selected.is_some_and(|o| o.name.to_lowercase().contains("head")) {
+            "headphones"
+        } else {
+            "speaker"
+        };
+        let selector = btn(
+            row![
+                icon(icon_name, 20, LILAC),
+                column![
+                    label("Output", 11, MUTED),
+                    strong(selected.map_or("No default device", |o| &o.name), 13, INK)
+                ]
+                .spacing(3)
+                .width(Fill),
+                icon("chevron", 16, SOFT)
+            ]
+            .spacing(12)
+            .align_y(Center),
+            (!data.outputs.is_empty()).then_some(Msg::Picker(Some(Picker::Output))),
+            PLATE,
+        )
+        .padding([10, 13])
+        .width(Fill);
+        let mut body = column![head, selector].spacing(11);
+        if let (Some(level), Some(id)) = (data.master, &data.output_id) {
+            body = body.push(volume("Master volume", level, |level| Command::SetMaster {
+                id: id.clone(),
+                level,
+            }))
+        }
+        let (name, icon_name, fg) = match data.mic_muted {
+            Some(true) => ("Muted", "off", RED),
+            Some(false) => ("On", "mic", GREEN),
+            None => ("Unavailable", "mic", MUTED),
+        };
+        body = body
+            .push(
+                btn(
+                    row![
+                        icon(icon_name, 18, fg),
+                        strong("Windows default mic", 13, INK),
+                        space(),
+                        strong(name, 13, fg)
+                    ]
+                    .spacing(10)
+                    .align_y(Center),
+                    data.toggle_mic().map(Msg::Sound),
+                    PLATE,
+                )
+                .padding([10, 13])
+                .width(Fill),
+            )
+            .push(rule());
+        body = body.push(row![
+            subheading("App volume"),
+            space(),
+            label(format!("{} sessions", data.apps.len()), 11, MUTED)
+        ]);
+        let mut apps = Column::new().spacing(5);
+        for app in &data.apps {
+            apps = apps.push(volume(&app.name, app.level, move |v| {
+                Command::SetApp(app.id.clone(), v)
+            }))
+        }
+        if data.apps.is_empty() {
+            apps = apps.push(label("No app sessions on this output.", 13, MUTED))
+        }
+        body = body.push(scroll(container(apps).padding([0, 5]), "apps"));
+        container(body)
+            .padding([15, 18])
+            .width(Fill)
+            .height(Fill)
+            .into()
+    }
+    pub(super) fn preferences(&self) -> El<'_> {
+        let p = &self.settings;
+        if self.picker == Some(Picker::Shortcut) {
+            let mut opts = column![header("Scratch shortcut", Msg::Picker(None), None)].spacing(8);
+            for (i, name) in HOTKEYS.iter().enumerate() {
+                opts = opts.push(option(name, "", p.shortcut == i, Msg::Shortcut(i)))
+            }
+            return container(opts).padding(16).width(Fill).height(Fill).into();
+        }
+        let title = header(
+            "Settings",
+            Msg::Back,
+            Some(
+                label(
+                    if self.demo {
+                        "Perch  ·  Demo"
+                    } else {
+                        concat!("Perch  ", env!("CARGO_PKG_VERSION"))
+                    },
+                    12,
+                    MUTED,
+                )
+                .into(),
+            ),
+        );
+        let layout = |float, name: &str, description: &str| {
+            let choice = p.floating == float;
+            let fg = if choice { LILAC } else { SOFT };
+            btn(
+                column![
+                    row![
+                        icon(if float { "float" } else { "edge" }, 19, fg),
+                        strong(name, 14, fg),
+                        space(),
+                        icon(if choice { "done" } else { "circle" }, 15, fg)
+                    ]
+                    .spacing(7)
+                    .align_y(Center),
+                    label(description, 12, SOFT)
+                ]
+                .spacing(7),
+                Some(Msg::Floating(float)),
+                if choice { TINT } else { PLATE },
+            )
+            .padding(12)
+            .width(Fill)
+        };
+        let mut body = column![
+            subheading("Bar layout"),
+            row![
+                layout(false, "Edge", "One pane at the top edge"),
+                layout(true, "Floating", "Pill with a wider split view")
+            ]
+            .spacing(9),
+            rule(),
+            btn(
+                row![
+                    icon("keys", 18, SOFT),
+                    strong("Scratch shortcut", 13, INK),
+                    space(),
+                    label(HOTKEYS[p.shortcut], 12, LILAC),
+                    icon("next", 15, MUTED)
+                ]
+                .spacing(9)
+                .align_y(Center),
+                Some(Msg::Picker(Some(Picker::Shortcut))),
+                TRANSPARENT
+            )
+            .padding([7, 6])
+            .width(Fill)
+        ]
+        .spacing(10);
+        if !self.demo && !self.surface.key_ok {
+            body = body.push(label(
+                "Shortcut unavailable. Choose another combination.",
+                12,
+                AMBER,
+            ))
+        }
+        if !self.demo && !self.surface.tray_ok {
+            body = body.push(label("Windows could not add the tray icon.", 12, AMBER))
+        }
+        let chime = btn(
+            row![
+                icon("bell", 17, SOFT),
+                strong("Soft alert sound", 13, INK),
+                space(),
+                strong(
+                    if p.chime { "On" } else { "Off" },
+                    13,
+                    if p.chime { GREEN } else { MUTED }
+                )
+            ]
+            .spacing(9)
+            .align_y(Center),
+            Some(Msg::Chime),
+            TRANSPARENT,
+        )
+        .padding([7, 6])
+        .width(Fill);
+        body = body
+            .push(
+                row![chime, chip("Test", Msg::Sound(Command::Chime), PLATE, SOFT)]
+                    .align_y(Center)
+                    .spacing(9),
+            )
+            .push(rule())
+            .push(
+                row![
+                    dotted(if self.online { GREEN } else { AMBER }),
+                    label(
+                        if self.online {
+                            "T3 Code connected"
+                        } else {
+                            "T3 Code offline"
+                        },
+                        13,
+                        SOFT
+                    ),
+                    space(),
+                    chip("Reconnect", Msg::Refresh, PLATE, LILAC)
+                ]
+                .spacing(8)
+                .align_y(Center),
+            );
+        if !self.online {
+            body = body.push(label(&self.connection, 12, SOFT))
+        }
+        let view = column![
+            title,
+            scroll(container(body).padding([0, 5]), "prefs"),
+            row![
+                label("Follows your focused display", 12, MUTED),
+                space(),
+                chip("Quit Perch", Msg::Quit, PLATE, RED)
+            ]
+            .align_y(Center)
+        ]
+        .spacing(14);
+        container(view)
+            .height(Fill)
+            .width(Fill)
+            .padding([15, 17])
+            .into()
+    }
+}

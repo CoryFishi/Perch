@@ -42,16 +42,27 @@ impl Display {
 }
 use std::{
     ptr::{null, null_mut},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
 };
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Foundation::{
+            CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT,
+            RECT, WPARAM,
+        },
         Graphics::Gdi::*,
+        System::Threading::CreateMutexW,
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
     core::w,
 };
+
+/// During a desktop change or activation Windows can briefly return no target.
+/// The display observer checks again when another window becomes foreground.
+pub fn has_foreground() -> bool {
+    // SAFETY: querying a borrowed window doesn't transfer ownership.
+    unsafe { !GetForegroundWindow().is_null() }
+}
 
 /// Re-evaluate only the foreground monitor. A borderless screen-sized client is
 /// full screen; maximized apps with title bars and the desktop are excluded.
@@ -62,6 +73,14 @@ pub fn foreground(own: usize) -> Option<Display> {
         if hwnd.is_null() || hwnd as usize == own {
             return None;
         }
+        for_window(hwnd)
+    }
+}
+
+fn for_window(hwnd: HWND) -> Option<Display> {
+    // SAFETY: called with a borrowed foreground window or local test window.
+    // The API calls return failure if the window has since been destroyed.
+    unsafe {
         let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -130,7 +149,108 @@ const TRAY: u32 = WM_APP + 601;
 const KEY: i32 = 19170;
 const ICON_ID: u32 = 731;
 const HOOK: usize = 0x5043;
+static PREVIOUS: AtomicUsize = AtomicUsize::new(0);
+static PREVIOUS_PID: AtomicU32 = AtomicU32::new(0);
+fn remember_previous(prior: HWND, own: HWND) {
+    if prior.is_null() || prior == own {
+        return;
+    }
+    let mut pid = 0;
+    // SAFETY: borrowed window and local process-id destination. No ownership transfer.
+    unsafe {
+        GetWindowThreadProcessId(prior, &mut pid);
+    }
+    if pid != 0 {
+        PREVIOUS_PID.store(pid, Ordering::Relaxed);
+        PREVIOUS.store(prior as usize, Ordering::Release)
+    }
+}
+
 static COMMAND: AtomicU32 = AtomicU32::new(0);
+static REVEAL: AtomicU32 = AtomicU32::new(0);
+/// One production bar per interactive session. Demo windows are independent.
+pub struct Instance(HANDLE);
+impl Instance {
+    pub fn acquire() -> Option<Self> {
+        // SAFETY: named handles are per logon session. Posting a registered message
+        // to the previous window never transfers pointers or thread data.
+        unsafe {
+            let msg = RegisterWindowMessageW(w!("Perch.Reveal.v1"));
+            REVEAL.store(msg, Ordering::Release);
+            let handle = CreateMutexW(null(), 0, w!("Local\\Perch.T3Code.v1"));
+            if handle.is_null() {
+                return None;
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                let previous = FindWindowW(null(), w!("Perch"));
+                if !previous.is_null() && msg != 0 {
+                    PostMessageW(previous, msg, 0, 0);
+                }
+                return None;
+            }
+            Some(Self(handle))
+        }
+    }
+}
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // SAFETY: the handle was created by acquire and belongs to this guard.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+pub const STRIP_WIDTH: u32 = 462;
+pub const STRIP_HEIGHT: u32 = 46;
+pub const FLOAT_GAP: u32 = 8;
+
+fn window_region(display: Display, frame: Frame) -> HRGN {
+    let px = |n: u32| (n as f32 * display.dpi.max(96) as f32 / 96.).round() as i32;
+    let expanded = !frame.edge && frame.height > px(100);
+    let top = if expanded {
+        px(STRIP_HEIGHT + FLOAT_GAP)
+    } else {
+        0
+    };
+    let radius = if frame.edge {
+        frame.radius
+    } else if expanded {
+        px(18)
+    } else {
+        px(23)
+    };
+    // SAFETY: only freshly allocated GDI regions are combined. The result is
+    // owned by the caller and every temporary GDI handle is released here.
+    unsafe {
+        let body = CreateRoundRectRgn(
+            0,
+            top,
+            frame.width + 1,
+            frame.height + 1,
+            2 * radius,
+            2 * radius,
+        );
+        if body.is_null() {
+            return body;
+        }
+        let extra = if frame.edge {
+            CreateRectRgn(0, 0, frame.width, frame.radius + 1)
+        } else if expanded {
+            let x = (frame.width - px(STRIP_WIDTH)).max(0) / 2;
+            let h = px(STRIP_HEIGHT);
+            CreateRoundRectRgn(x, 0, frame.width - x + 1, h + 1, h, h)
+        } else {
+            null_mut()
+        };
+        if !extra.is_null() {
+            CombineRgn(body, body, extra, RGN_OR);
+            DeleteObject(extra);
+        }
+        body
+    }
+}
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
 pub fn event() -> Option<Native> {
     match COMMAND.swap(0, Ordering::AcqRel) {
@@ -199,29 +319,7 @@ fn tray(hwnd: HWND, add: bool) -> bool {
     }
 }
 pub fn icon_rgba() -> Vec<u8> {
-    let mut image = Vec::with_capacity(4096);
-    for y in 0..32_i32 {
-        for x in 0..32_i32 {
-            let dx = (x - 15).abs().saturating_sub(8).max(0);
-            let dy = (y - 15).abs().saturating_sub(8).max(0);
-            let stem = (8..13).contains(&x) && (7..26).contains(&y);
-            let bowl = ((x - 17).pow(2) + (y - 13).pow(2) <= 46
-                && (x - 17).pow(2) + (y - 13).pow(2) > 6)
-                || ((10..17).contains(&x) && ((7..11).contains(&y) || (16..20).contains(&y)));
-            let light = (x - 23).pow(2) + (y - 23).pow(2) <= 6;
-            let pixel = if dx * dx + dy * dy > 61 {
-                [0, 0, 0, 0]
-            } else if light {
-                [104, 225, 179, 255]
-            } else if stem || bowl {
-                [215, 196, 255, 255]
-            } else {
-                [25, 23, 37, 255]
-            };
-            image.extend_from_slice(&pixel);
-        }
-    }
-    image
+    include_bytes!(concat!(env!("OUT_DIR"), "/tray.rgba")).to_vec()
 }
 
 fn show_menu(hwnd: HWND) {
@@ -247,6 +345,7 @@ fn show_menu(hwnd: HWND) {
             let title: Vec<u16> = name.encode_utf16().chain([0]).collect();
             AppendMenuW(menu, MF_STRING, id, title.as_ptr());
         }
+        remember_previous(GetForegroundWindow(), hwnd);
         SetForegroundWindow(hwnd);
         let choice = TrackPopupMenu(
             menu,
@@ -265,6 +364,24 @@ fn show_menu(hwnd: HWND) {
     }
 }
 
+// A separate test pointer lets Windows smoke tests exercise the rendered
+// controls with posted messages while the user's real mouse is in another app.
+// TrackMouseEvent otherwise queues a leave event for the physical pointer.
+unsafe extern "system" fn demo_pointer(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    if msg == 0x02a3 {
+        return 0;
+    } // WM_MOUSELEAVE
+    // SAFETY: forwards untouched window arguments to the next procedure.
+    unsafe { DefSubclassProc(hwnd, msg, w, l) }
+}
+
 unsafe extern "system" fn events(
     hwnd: HWND,
     msg: u32,
@@ -276,6 +393,7 @@ unsafe extern "system" fn events(
     // SAFETY: installed by SetWindowSubclass on the Iced window's owning thread.
     unsafe {
         match msg {
+            WM_ACTIVATE if w & 0xffff != WA_INACTIVE as usize => remember_previous(l as HWND, hwnd),
             TRAY => {
                 match l as u32 {
                     WM_LBUTTONUP => COMMAND.store(2, Ordering::Release),
@@ -285,6 +403,7 @@ unsafe extern "system" fn events(
                 return 0;
             }
             WM_HOTKEY if w == KEY as usize => {
+                remember_previous(GetForegroundWindow(), hwnd);
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 SetForegroundWindow(hwnd);
                 COMMAND.store(1, Ordering::Release);
@@ -299,6 +418,10 @@ unsafe extern "system" fn events(
                 tray(hwnd, false);
                 UnregisterHotKey(hwnd, KEY);
                 RemoveWindowSubclass(hwnd, Some(events), HOOK);
+            }
+            id if id != 0 && id == REVEAL.load(Ordering::Relaxed) => {
+                COMMAND.store(2, Ordering::Release);
+                return 0;
             }
             id if id != 0 && id == TASKBAR.load(Ordering::Relaxed) => {
                 tray(hwnd, true);
@@ -343,6 +466,9 @@ impl Surface {
                 RegisterWindowMessageW(w!("TaskbarCreated")),
                 Ordering::Relaxed,
             );
+            if !integration && std::env::args_os().any(|s| s == "--virtual-pointer") {
+                SetWindowSubclass(hwnd, Some(demo_pointer), HOOK + 1, 0);
+            }
             if integration && SetWindowSubclass(hwnd, Some(events), HOOK, 0) != 0 {
                 self.tray_ok = tray(hwnd, true);
                 self.key_ok = set_key(hwnd, key)
@@ -368,6 +494,29 @@ impl Surface {
     }
     pub fn invalidate(&mut self) {
         self.last = None
+    }
+    pub fn restore_focus(&self) {
+        if !self.focused() {
+            return;
+        }
+        let prior = PREVIOUS.swap(0, Ordering::AcqRel) as HWND;
+        if prior.is_null() {
+            return;
+        }
+        // SAFETY: a former foreground HWND can be recycled. Check that its
+        // process still matches, and leave focus alone if the user switched.
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(prior, &mut pid);
+            if pid != 0
+                && pid == PREVIOUS_PID.load(Ordering::Relaxed)
+                && IsWindowVisible(prior) != 0
+                && IsIconic(prior) == 0
+                && self.focused()
+            {
+                SetForegroundWindow(prior);
+            }
+        }
     }
     pub fn focused(&self) -> bool {
         // SAFETY: retrieving the foreground handle does not transfer ownership.
@@ -400,26 +549,21 @@ impl Surface {
                     f.height,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
-                let shape =
-                    CreateRoundRectRgn(0, 0, f.width + 1, f.height + 1, f.radius * 2, f.radius * 2);
-                if !shape.is_null() {
-                    if f.edge {
-                        let top = CreateRectRgn(0, 0, f.width, f.radius + 1);
-                        if !top.is_null() {
-                            CombineRgn(shape, shape, top, RGN_OR);
-                            DeleteObject(top);
-                        }
-                    }
-                    if SetWindowRgn(hwnd, shape, 1) == 0 {
-                        DeleteObject(shape);
-                    }
+                let shape = window_region(d, f);
+                if !shape.is_null() && SetWindowRgn(hwnd, shape, 1) == 0 {
+                    DeleteObject(shape);
                 }
                 self.last = Some(f);
                 self.hidden = false;
             }
             if focus {
                 SetForegroundWindow(hwnd);
-                SetFocus(hwnd);
+                // Windows can decline activation when the initiating event did
+                // not come from the foreground app. Setting focus in a background
+                // input queue then causes spurious focus and blur notifications.
+                if GetForegroundWindow() == hwnd {
+                    SetFocus(hwnd);
+                }
             }
         }
     }
@@ -427,6 +571,127 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn floating_expansion_does_not_block_the_desktop_beside_the_pill() {
+        let display = Display {
+            width: 1920,
+            height: 1080,
+            dpi: 144,
+            ..Default::default()
+        };
+        for floating in [false, true] {
+            let f = display.place(800, 626, floating);
+            let shape = window_region(display, f);
+            assert!(!shape.is_null());
+            // SAFETY: a test-owned GDI region valid through DeleteObject.
+            unsafe {
+                assert_ne!(PtInRegion(shape, 600, 35), 0);
+                assert_eq!(PtInRegion(shape, 40, 10) != 0, !floating);
+                assert_eq!(PtInRegion(shape, 600, 75) != 0, !floating);
+                assert_ne!(PtInRegion(shape, 200, 95), 0);
+                DeleteObject(shape);
+            }
+        }
+    }
+    #[test]
+    #[ignore = "creates a transparent, non-activating test window on each attached monitor"]
+    fn attached_monitors_and_fullscreen_detection() {
+        unsafe extern "system" fn get_monitor(
+            _: HMONITOR,
+            _: HDC,
+            rect: *mut RECT,
+            target: isize,
+        ) -> i32 {
+            // SAFETY: EnumDisplayMonitors provides a valid rect and is synchronous.
+            unsafe {
+                (*(target as *mut Vec<RECT>)).push(*rect);
+            }
+            1
+        }
+        let mut monitors: Vec<RECT> = Vec::new();
+        // SAFETY: local Windows class, hidden until fully transparent. The test
+        // owns both handles and never activates either window.
+        unsafe {
+            assert_ne!(
+                EnumDisplayMonitors(
+                    null_mut(),
+                    null(),
+                    Some(get_monitor),
+                    &mut monitors as *mut Vec<RECT> as isize
+                ),
+                0
+            );
+            let create = || {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                    w!("STATIC"),
+                    w!("Perch monitor test"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    2,
+                    2,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                )
+            };
+            let host = create();
+            let bar = create();
+            assert!(!host.is_null() && !bar.is_null());
+            SetLayeredWindowAttributes(bar, 0, 0, LWA_ALPHA);
+            SetLayeredWindowAttributes(host, 0, 0, LWA_ALPHA);
+            let mut surface = Surface::default();
+            surface.attach(bar as usize, 0, false);
+            assert!(!monitors.is_empty());
+            for area in &monitors {
+                let (w, h) = (area.right - area.left, area.bottom - area.top);
+                SetWindowPos(
+                    host,
+                    null_mut(),
+                    area.left + 42,
+                    area.top + 28,
+                    w / 2,
+                    h / 2,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+                let d = for_window(host).unwrap();
+                assert_eq!((d.x, d.y, d.width, d.height), (area.left, area.top, w, h));
+                assert!(!d.fullscreen);
+                surface.display = Some(d);
+                surface.place(STRIP_WIDTH, STRIP_HEIGHT, false, false, false);
+                let mut rect = RECT::default();
+                assert_ne!(GetWindowRect(bar, &mut rect), 0);
+                assert!(
+                    (rect.left + rect.right - area.left - area.right).abs() <= 1
+                        && rect.top == area.top
+                );
+                SetWindowPos(
+                    host,
+                    null_mut(),
+                    area.left,
+                    area.top,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+                let full = for_window(host).unwrap();
+                assert!(full.fullscreen);
+                surface.display = Some(full);
+                surface.place(STRIP_WIDTH, STRIP_HEIGHT, false, true, false);
+                assert_eq!(IsWindowVisible(bar), 0);
+                surface.place(502, 358, false, false, false);
+                assert_ne!(IsWindowVisible(bar), 0);
+                println!(
+                    "Verified {}x{} monitor at ({}, {}) and full screen",
+                    w, h, d.x, d.y
+                )
+            }
+            DestroyWindow(host);
+            DestroyWindow(bar);
+        }
+    }
     #[test]
     fn left_monitor_and_scale_are_physical() {
         let screen = Display {

@@ -14,6 +14,8 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "tokio", "svg", "advanced"] }
 raw-window-handle = "0.6"
+tokio = { version = "1", features = ["time", "rt-multi-thread"] }
+png = "0.18"
 windows-core = "0.62.2"
 windows-future = "0.3.2"
 windows = { version = "0.62.2", features = [
@@ -30,6 +32,12 @@ windows-sys = { version = "0.61", features = [
 ] }
 tungstenite = "0.29"
 ureq = { version = "3", default-features = false, features = ["json"] }
+
+[dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_System_StationsAndDesktops"] }
+
+[build-dependencies]
+embed-resource = "3.0"
 
 [profile.dev]
 debug = 0

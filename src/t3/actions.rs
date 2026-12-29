@@ -24,16 +24,17 @@ pub struct Launch {
     pub project: Option<String>,
     pub selection: Option<Value>,
     pub worktree: bool,
+    pub base_ref: String,
     pub plan: bool,
     pub mode: Option<String>,
 }
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delivery {
     Send,
-    Steer,
-    Queue,
+    Steer(String),
+    Queue(String),
 }
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Organize {
     Pin,
     Unpin,
@@ -41,7 +42,7 @@ pub enum Organize {
     Wake,
     Settle,
     Reopen,
-    Stop,
+    Stop(String),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -52,7 +53,7 @@ pub enum Action {
     Diff(String, u64),
     Open(String),
     Hide,
-    Desktop,
+    Desktop(String),
     Reconnect,
 }
 #[derive(Debug, Clone, PartialEq)]
@@ -61,7 +62,7 @@ pub enum Outcome {
     Sent(String),
     Changed(String),
     Answered(String),
-    Patch(String, String),
+    Patch(String, u64, String),
     Desktop,
 }
 
@@ -128,27 +129,28 @@ pub(crate) fn uid() -> String {
 }
 fn build_message(row: &Thread, delivery: Delivery, body: &str) -> Result<Value> {
     ensure!(!body.trim().is_empty(), "Write a message first.");
+    ensure!(row.can_message(), "Open the parent thread to continue.");
+    let current = match &delivery {
+        Delivery::Send => !row.busy(),
+        Delivery::Queue(target) | Delivery::Steer(target) => {
+            !target.is_empty() && *target == row.active_run
+        }
+    };
     ensure!(
-        row.parent.is_empty() && !row.detached,
-        "Open the parent thread to continue."
-    );
-    ensure!(
-        row.busy() || delivery == Delivery::Send,
-        "The turn has ended. Your unsent message is still here."
+        current,
+        "The turn changed. Review your draft before sending again."
     );
     let mut packet = json!({"type":"message.dispatch","createdBy":"user","creationSource":"web",
         "commandId":uid(),"threadId":row.id,"messageId":uid(),"text":body,"attachments":[],
         "dispatchMode":{"type":"start_immediately"}});
     match delivery {
-        Delivery::Queue => {
+        Delivery::Queue(_) => {
             packet["dispatchMode"]["type"] = json!("queue_after_active");
             packet["explicitQueue"] = json!(true)
         }
-        Delivery::Steer => {
+        Delivery::Steer(target) => {
             packet["deliveryIntent"] = json!("steer");
-            if !row.active_run.is_empty() {
-                packet["dispatchMode"] = json!({"type":"steer_active","targetRunId":row.active_run})
-            }
+            packet["dispatchMode"] = json!({"type":"steer_active","targetRunId":target})
         }
         Delivery::Send => packet["deliveryIntent"] = json!("auto"),
     }
@@ -180,11 +182,17 @@ fn launch_body(req: &Launch, project: &str, catalog: &Catalog, id: &str) -> Resu
         .chars()
         .take(100)
         .collect::<String>();
+    let workspace = if req.project.is_some() && req.worktree {
+        let base = req.base_ref.trim();
+        json!({"type":"worktree","baseRef":if base.is_empty(){"HEAD"}else{base}})
+    } else {
+        json!({"type":"root"})
+    };
     Ok(
         json!({"commandId":uid(),"creationSource":"web","threadId":id,"projectId":project,
         "title":title,"generateTitle":true,"modelSelection":selection,"runtimeMode":mode,
         "interactionMode":if req.plan{"plan"}else{"default"},
-        "workspaceStrategy":{"type":if req.project.is_some()&&req.worktree{"worktree"}else{"root"}},
+        "workspaceStrategy":workspace,
         "initialMessage":{"messageId":uid(),"text":req.text,"attachments":[]}}),
     )
 }
@@ -200,14 +208,24 @@ fn manage(t: &Thread, action: Organize) -> Result<Value> {
         Organize::Wake => "unsnooze",
         Organize::Settle => "settle",
         Organize::Reopen => "unsettle",
-        Organize::Stop => "stop",
+        Organize::Stop(ref target) => {
+            ensure!(
+                !target.is_empty() && *target == t.active_run,
+                "The active turn changed. Check the thread before stopping."
+            );
+            return Ok(
+                json!({"type":"run.interrupt","commandId":uid(),"threadId":t.id,"runId":target}),
+            );
+        }
     };
     let mut packet = json!({"type":format!("thread.{kind}"),"commandId":uid(),"threadId":t.id});
     match action {
         Organize::Snooze(time) => {
             ensure!(
-                t.request_kind.is_empty() || t.request_kind == "user_input",
-                "Resolve the permission request before snoozing."
+                (t.request.is_empty() || t.request_kind == "user_input")
+                    && !t.guest
+                    && !t.queued_start(chrono::Utc::now().timestamp_millis()),
+                "Resolve pending approvals, guest requests or queued starts before snoozing."
             );
             packet["snoozedUntil"] = json!(
                 chrono::DateTime::from_timestamp_millis(time)
@@ -217,7 +235,6 @@ fn manage(t: &Thread, action: Organize) -> Result<Value> {
         }
         Organize::Reopen | Organize::Wake => packet["reason"] = json!("user"),
         Organize::Settle if !t.run.is_empty() => packet["expectedLatestRunId"] = json!(t.run),
-        Organize::Stop => ensure!(t.busy(), "That turn has finished."),
         _ => {}
     }
     Ok(packet)
@@ -261,11 +278,11 @@ pub(crate) fn perform(link: &mut Link, s: &Sidebar, cfg: &Catalog, a: &Action) -
                 !matches!(op, Organize::Snooze(_)) || !s.child_waiting(id),
                 "Answer the pending child request first."
             );
-            link.call(DISPATCH, manage(get(id)?, *op)?)?;
+            link.call(DISPATCH, manage(get(id)?, op.clone())?)?;
             Outcome::Changed(id.clone())
         }
         Action::Message(id, how, body) => {
-            link.call(DISPATCH, build_message(get(id)?, *how, body)?)?;
+            link.call(DISPATCH, build_message(get(id)?, how.clone(), body)?)?;
             Outcome::Sent(id.clone())
         }
         Action::Reply(request, response) => {
@@ -286,7 +303,7 @@ pub(crate) fn perform(link: &mut Link, s: &Sidebar, cfg: &Catalog, a: &Action) -
                 "orchestration.getFullThreadDiff",
                 json!({"threadId":id,"toTurnCount":to}),
             )?;
-            Outcome::Patch(id.clone(), collect_patch(&result))
+            Outcome::Patch(id.clone(), *to, collect_patch(&result))
         }
         _ => anyhow::bail!("This is a local command."),
     })
@@ -330,8 +347,54 @@ mod tests {
             id: "child".into(),
             ..Default::default()
         };
-        assert!(manage(&t, Organize::Stop).is_err());
+        assert!(manage(&t, Organize::Stop("run".into())).is_err());
         assert!(manage(&t, Organize::Pin).is_err());
+    }
+    #[test]
+    fn t3_no_messages_to_workflow_steps_or_snooze_for_pending_guest_and_queued_work() {
+        let child = Thread {
+            child: true,
+            ..Default::default()
+        };
+        assert!(build_message(&child, Delivery::Send, "go").is_err());
+        let guest = Thread {
+            guest: true,
+            ..Default::default()
+        };
+        assert!(manage(&guest, Organize::Snooze(9999999999999)).is_err());
+        let queued = Thread {
+            status: "queued".into(),
+            ..Default::default()
+        };
+        assert!(manage(&queued, Organize::Snooze(9999999999999)).is_err());
+    }
+    #[test]
+    fn t3_accepts_followups_to_app_children_but_not_native_children() {
+        let child = |source: &str| {
+            Thread::parse(
+                &json!({"id":"task","creationSource":source,"lineage":{"relationshipToParent":"subagent","parentThreadId":"parent"}}),
+            )
+        };
+        assert!(build_message(&child("mcp"), Delivery::Send, "test this").is_ok());
+        assert!(build_message(&child("provider"), Delivery::Send, "test this").is_err())
+    }
+    #[test]
+    fn t3_rejects_ambiguous_or_replaced_turns() {
+        let mut t = Thread {
+            id: "id".into(),
+            status: "starting".into(),
+            ..Default::default()
+        };
+        assert!(build_message(&t, Delivery::Steer(String::new()), "hi").is_err());
+        t.active_run = "a".into();
+        assert!(build_message(&t, Delivery::Send, "late").is_err());
+        let stop = manage(&t, Organize::Stop("a".into())).unwrap();
+        assert_eq!(stop["type"], "run.interrupt");
+        assert_eq!(stop["runId"], "a");
+        t.active_run = "b".into();
+        assert!(build_message(&t, Delivery::Steer("a".into()), "steer a").is_err());
+        assert!(build_message(&t, Delivery::Queue("a".into()), "after a").is_err());
+        assert!(manage(&t, Organize::Stop("a".into())).is_err());
     }
     #[test]
     fn t3_no_delivery_confusion() {
@@ -339,11 +402,11 @@ mod tests {
             id: "id".into(),
             ..Default::default()
         };
-        assert!(build_message(&t, Delivery::Steer, "late").is_err());
+        assert!(build_message(&t, Delivery::Steer("current".into()), "late").is_err());
         t.active_run = "current".into();
-        let s = build_message(&t, Delivery::Steer, "focus").unwrap();
+        let s = build_message(&t, Delivery::Steer("current".into()), "focus").unwrap();
         assert_eq!(s["deliveryIntent"], "steer");
-        let q = build_message(&t, Delivery::Queue, "later").unwrap();
+        let q = build_message(&t, Delivery::Queue("current".into()), "later").unwrap();
         assert_eq!(q["dispatchMode"]["type"], "queue_after_active");
         assert_ne!(q["messageId"], s["messageId"]);
         assert!(build_message(&t, Delivery::Send, "  ").is_err());
@@ -351,10 +414,13 @@ mod tests {
     #[test]
     #[ignore = "mutates only an explicitly marked isolated profile, never sends a prompt"]
     fn t3_isolated_roundtrip() {
-        let base = std::path::PathBuf::from(std::env::var_os("PERCH_TEST_HOME").unwrap());
+        let run = crate::t3::integration::Isolated::start().unwrap();
+        let base = run.base.clone();
         assert_ne!(
             base.canonicalize().unwrap(),
-            crate::t3::transport::home().canonicalize().unwrap()
+            crate::t3::transport::home()
+                .canonicalize()
+                .unwrap_or_default()
         );
         assert!(base.join("perch-test-only").is_file());
         let mut link = Link::connect(&base, false).unwrap();
@@ -405,7 +471,7 @@ mod tests {
             Organize::Settle,
             Organize::Reopen,
         ] {
-            perform(&mut link, &s, &c, &Action::Manage(id.clone(), op)).unwrap();
+            perform(&mut link, &s, &c, &Action::Manage(id.clone(), op.clone())).unwrap();
             s = Sidebar::from_value(&link.shell().unwrap(), true, false, now);
             let row = &s.threads[&id];
             assert_eq!(row.pinned, op == Organize::Pin);
@@ -435,6 +501,10 @@ mod tests {
         assert_eq!(
             launch_body(&project, "project", &c, "id").unwrap()["workspaceStrategy"]["type"],
             "worktree"
+        );
+        assert_eq!(
+            launch_body(&project, "project", &c, "id").unwrap()["workspaceStrategy"]["baseRef"],
+            "HEAD"
         );
     }
 }

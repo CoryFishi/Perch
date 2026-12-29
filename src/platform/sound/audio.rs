@@ -353,6 +353,81 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "changes only a new, nonpersistent silent session for this test executable"]
+    fn silent_local_app_volume_round_trip() -> anyhow::Result<()> {
+        use windows::Win32::Media::Audio::{
+            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_NOPERSIST, IAudioClient,
+        };
+        let _apartment = super::super::Apartment::init().expect("Windows COM apartment");
+        let mut audio = Audio::default();
+        let mut state = Snapshot::default();
+        audio.refresh(&mut state, true);
+        let out = audio.current_output().expect("Default output");
+        let path = process_path(std::process::id()).expect("Test process path");
+        let id = app_key(&out.id, &path);
+        assert!(
+            !state.apps.iter().any(|a| a.id == id),
+            "There is already a session from this test binary"
+        );
+        let guid = windows::core::GUID::from_u128(uuid::Uuid::new_v4().as_u128());
+        // SAFETY: create a new GUID-scoped shared render session. It is never
+        // started. GetMixFormat returns storage freed with the COM allocator.
+        let (client, volume) = unsafe {
+            let client: IAudioClient = out.device.Activate(CLSCTX_ALL, None)?;
+            let format = client.GetMixFormat()?;
+            let init = client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_NOPERSIST,
+                0,
+                0,
+                format,
+                Some(&guid),
+            );
+            CoTaskMemFree(Some(format.cast()));
+            init?;
+            let volume: ISimpleAudioVolume = client.GetService()?;
+            (client, volume)
+        };
+        audio.refresh(&mut state, true);
+        let before = state
+            .apps
+            .iter()
+            .find(|a| a.id == id)
+            .expect("Test session missing")
+            .level;
+        let change = if before == 37 { 61 } else { 37 };
+        assert_eq!(
+            audio
+                .current_output()
+                .unwrap()
+                .sessions()
+                .unwrap()
+                .into_iter()
+                .filter(|(row, _)| row.id == id)
+                .count(),
+            1
+        );
+        for level in [change, before] {
+            audio.set_app(&id, level).expect("Set silent test volume");
+            // SAFETY: the volume interface is from our own client on this thread.
+            assert_eq!(
+                percentage(unsafe { volume.GetMasterVolume()? }),
+                Some(level)
+            );
+            audio.refresh(&mut state, true);
+            assert!(
+                state
+                    .apps
+                    .iter()
+                    .any(|app| app.id == id && app.level == level)
+            );
+        }
+        drop(volume);
+        drop(client);
+        Ok(())
+    }
+
+    #[test]
     fn mixer_groups_by_identity_uses_highest_level_and_sorts_stably() {
         let volume = |id: &str, name: &str, level| AppVolume {
             id: id.into(),

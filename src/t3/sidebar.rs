@@ -94,6 +94,19 @@ pub struct Thread {
     pub branch: String,
     pub guest: bool,
     pub plan: bool,
+    pub started: i64,
+    pub user_message: i64,
+    pub request_at: i64,
+    pub waiting_on_user: bool,
+    pub side_chat: bool,
+    pub native_child: bool,
+    pub app_child: bool,
+    pub holding: bool,
+    pub monitor_wait: bool,
+    pub active_child: bool,
+    pub ordinal: usize,
+    pub moved_from: String,
+    pub continues_as: String,
 }
 impl Thread {
     pub fn parse(v: &Value) -> Self {
@@ -103,11 +116,37 @@ impl Thread {
             || v["lineage"]["workflowStep"] == true;
         let snoozed = ts(&v["snoozedAt"]);
         let completed = ts(&v["latestRunCompletedAt"]);
-        let bad = v["status"] == "failed";
-        let wake = (!req.is_null()
-            && (req["kind"] != "user_input" || ts(&req["createdAt"]) > snoozed))
-            || (bad && completed > snoozed)
+        let bad = matches!(text(&v["status"]), "failed" | "error");
+        let waits = array(&v["pendingBackgroundTasks"])
+            .iter()
+            .filter(|task| task["needsUserAction"] == true)
+            .map(|task| ts(&task["needsUserActionAt"]))
+            .max();
+        let question_at = if req["kind"] == "user_input" {
+            ts(&req["createdAt"])
+        } else {
+            0
+        }
+        .max(waits.unwrap_or(0));
+        let wake = (!req.is_null() && req["kind"] != "user_input")
+            || ((req["kind"] == "user_input" || waits.is_some())
+                && (snoozed == 0 || question_at == 0 || question_at > snoozed))
+            || (bad && (snoozed == 0 || completed > snoozed))
             || v["pendingGuestMessageCount"].as_u64().unwrap_or_default() > 0;
+        let blocked = bad
+            || (v["latestRunPermissionDenied"] == true
+                && (completed == 0 || ts(&v["lastVisitedAt"]) < completed));
+        let background = array(&v["pendingBackgroundTasks"]);
+        let holding = !blocked
+            && background.iter().any(|task| {
+                task["awaited"] == true
+                    || matches!(text(&task["kind"]), "subagent" | "background_task")
+            });
+        let monitor_wait = v["latestRunBackgroundWake"] == true
+            && background.iter().any(|task| {
+                task["kind"] == "monitor"
+                    && !text(&task["taskId"]).starts_with("pull-request-watch:")
+            });
         let status = if !v["activityRunStatus"].is_null() {
             text(&v["activityRunStatus"])
         } else {
@@ -124,8 +163,44 @@ impl Thread {
             status: status.into(),
             run: text(&v["latestRunId"]).into(),
             active_run: text(&v["activeRunId"]).into(),
-            request: text(&req["id"]).into(),
-            request_kind: text(&req["kind"]).into(),
+            request: if req["kind"] == "auth_refresh" {
+                String::new()
+            } else if req["id"].is_null() && waits.is_some() {
+                format!("wait:{question_at}")
+            } else {
+                text(&req["id"]).into()
+            },
+            request_kind: if req["kind"].is_null() && waits.is_some() {
+                "user_input".into()
+            } else {
+                text(&req["kind"]).into()
+            },
+            request_at: question_at,
+            waiting_on_user: waits.is_some(),
+            started: ts(&v["latestRunStartedAt"]),
+            user_message: ts(&v["latestUserMessageAt"]),
+            side_chat: v["lineage"]["sideChat"] == true,
+            native_child: child && v["creationSource"] == "provider",
+            app_child: v["lineage"]["workflowStep"] != true
+                && (v["lineage"]["sideChat"] == true
+                    || v["lineage"]["relationshipToParent"] == "subagent"
+                        && v["creationSource"] != "provider"),
+            holding,
+            monitor_wait,
+            active_child: v.get("activityRunStatus").map_or(
+                matches!(status, "preparing" | "starting" | "running" | "waiting"),
+                |a| !a.is_null(),
+            ) || req["userOnly"] == true
+                || waits.is_some()
+                || (req["kind"] != "user_input"
+                    && v["runningSubagentCount"].as_u64().unwrap_or_default() > 0),
+            moved_from: text(&v["movedFrom"]["threadId"]).into(),
+            continues_as: if v["handoff"]["state"] == "departed" {
+                text(&v["handoff"]["threadId"]).into()
+            } else {
+                String::new()
+            },
+            ordinal: 0,
             user_only: req["userOnly"] == true,
             pinned: !v["pinnedAt"].is_null(),
             settled: v["settledOverride"] == "settled",
@@ -153,11 +228,19 @@ impl Thread {
             active_at: ts(&v["activeOrderAt"]),
             unsettled_at: ts(&v["unsettledAt"]),
             settled_at: ts(&v["settledAt"]),
-            quiet: v["latestRunQuiet"] == true,
+            quiet: (v["latestRunQuiet"] == true || v["latestRunStopRequested"] == true)
+                && status == "completed"
+                && req.is_null()
+                && waits.is_none(),
             branch: text(&v["branch"]).into(),
             guest: v["pendingGuestMessageCount"].as_u64().unwrap_or_default() > 0,
             plan: v["interactionMode"] == "plan" && v["hasActionableProposedPlan"] == true,
         }
+    }
+    pub fn can_message(&self) -> bool {
+        (!self.child && self.parent.is_empty() || self.app_child && !self.native_child)
+            && !self.detached
+            && !self.settled
     }
     pub fn busy(&self) -> bool {
         !self.active_run.is_empty()
@@ -166,6 +249,20 @@ impl Thread {
                 "preparing" | "queued" | "starting" | "running" | "waiting"
             )
     }
+    pub fn queued_start(&self, now: i64) -> bool {
+        matches!(self.status.as_str(), "preparing" | "queued" | "starting")
+            || (self.user_message > 0
+                && now.abs_diff(self.user_message) <= 120_000
+                && self.requested.max(self.started).max(self.completed) < self.user_message)
+    }
+    fn activity_at(&self) -> i64 {
+        let latest = self
+            .user_message
+            .max(self.requested)
+            .max(self.started)
+            .max(self.completed);
+        if latest > 0 { latest } else { self.updated }
+    }
     pub fn state(&self) -> &str {
         if !self.request.is_empty() {
             if self.request_kind == "user_input" {
@@ -173,7 +270,7 @@ impl Thread {
             } else {
                 "approval"
             }
-        } else if self.busy() {
+        } else if self.busy() || (self.holding || self.monitor_wait) && self.status == "completed" {
             "running"
         } else if self.status == "failed" || self.status == "error" {
             "failed"
@@ -201,7 +298,9 @@ impl Thread {
         let mut base = self.base();
         if working {
             let returned = self.requested.max(self.completed);
-            base = base.max(formed.map_or(returned, |f| returned.min(f)));
+            if let Some(f) = formed {
+                base = base.max(returned.min(f));
+            }
         }
         if !self.active_key.is_empty() && (!working || self.active_at >= base && self.active_at > 0)
         {
@@ -227,6 +326,8 @@ pub struct Sidebar {
     pub by_sent: bool,
     pub event_log: String,
     pub sequence: u64,
+    pub child_requests: HashSet<String>,
+    pub next_ordinal: usize,
 }
 impl Sidebar {
     pub fn from_value(v: &Value, working: bool, by_sent: bool, now: i64) -> Self {
@@ -257,7 +358,13 @@ impl Sidebar {
         if !t["archivedAt"].is_null() || !t["deletedAt"].is_null() {
             self.threads.remove(id);
         } else {
-            self.threads.insert(id.into(), Arc::new(Thread::parse(t)));
+            let mut next = Thread::parse(t);
+            next.ordinal = self.threads.get(id).map(|r| r.ordinal).unwrap_or_else(|| {
+                let i = self.next_ordinal;
+                self.next_ordinal += 1;
+                i
+            });
+            self.threads.insert(id.into(), Arc::new(next));
         }
     }
     pub fn project(&self, id: &str) -> Option<&Project> {
@@ -295,17 +402,58 @@ impl Sidebar {
         }
         true
     }
+    pub fn snoozed(&self, t: &Thread, now: i64) -> bool {
+        t.snooze > now && !self.child_waiting(&t.id)
+    }
     pub fn child_waiting(&self, id: &str) -> bool {
-        self.children.get(id).is_some_and(|c| {
-            c.iter().any(|child| {
-                self.threads
-                    .get(child)
-                    .is_some_and(|t| !t.request.is_empty())
-            })
-        })
+        self.child_requests.contains(id)
+    }
+    fn roll_up_requests(&self) -> HashSet<String> {
+        let mut waiting = HashSet::new();
+        for t in self
+            .threads
+            .values()
+            .filter(|r| r.child && !r.request.is_empty() && !r.native_child)
+        {
+            if t.side_chat {
+                waiting.insert(t.parent.clone());
+                continue;
+            }
+            if !t.active_child {
+                continue;
+            }
+            let coordinator_can_answer =
+                t.request_kind == "user_input" && !t.user_only && !t.waiting_on_user;
+            let mut seen = HashSet::from([t.id.as_str()]);
+            let mut parent = t.parent.as_str();
+            while !parent.is_empty() && seen.insert(parent) {
+                let Some(ancestor) = self.threads.get(parent) else {
+                    break;
+                };
+                if coordinator_can_answer
+                    && (ancestor.busy()
+                        || (parent == t.parent
+                            && t.request_at > ancestor.requested
+                            && !(matches!(ancestor.status.as_str(), "interrupted" | "cancelled")
+                                && ancestor.completed >= t.request_at)))
+                {
+                    break;
+                }
+                waiting.insert(parent.to_owned());
+                parent = &ancestor.parent;
+            }
+        }
+        waiting
     }
     pub fn sort(&mut self, now: i64) {
         self.children.clear();
+        self.child_requests = self.roll_up_requests();
+        let moved: HashSet<_> = self
+            .threads
+            .values()
+            .filter(|r| !r.child && !r.moved_from.is_empty())
+            .map(|r| r.moved_from.as_str())
+            .collect();
         let mut visible = Vec::new();
         let mut pinned = HashSet::new();
         for row in self.threads.values() {
@@ -317,7 +465,16 @@ impl Sidebar {
                     .push(t.id.clone());
                 continue;
             }
-            if t.pinned && t.snooze <= now && !t.settled && !t.group.is_empty() {
+            if moved.contains(t.id.as_str())
+                || (!t.continues_as.is_empty()
+                    && self
+                        .threads
+                        .get(&t.continues_as)
+                        .is_some_and(|to| !to.child))
+            {
+                continue;
+            }
+            if t.pinned && !self.snoozed(t, now) && !t.settled && !t.group.is_empty() {
                 pinned.insert(&t.group);
             }
             visible.push(t);
@@ -327,7 +484,7 @@ impl Sidebar {
         }
         let mut parts: [Vec<&Thread>; 5] = Default::default();
         for &t in &visible {
-            let category = if t.snooze > now && !self.child_waiting(&t.id) {
+            let category = if self.snoozed(t, now) {
                 Section::Snoozed
             } else if t.settled {
                 Section::Settled
@@ -338,11 +495,8 @@ impl Sidebar {
                 && t.group.is_empty()
                 && !t.guest
                 && t.request.is_empty()
-                && t.busy()
-                && !self
-                    .children
-                    .get(&t.id)
-                    .is_some_and(|a| a.iter().any(|id| !self.threads[id].request.is_empty()))
+                && (t.busy() || (t.holding || t.status == "idle" && !t.run.is_empty()) && !t.plan)
+                && !self.child_waiting(&t.id)
             {
                 Section::Working
             } else {
@@ -377,17 +531,23 @@ impl Sidebar {
                     rows.sort_by_cached_key(|t| (keys[&t.id].clone(), t.id.clone()));
                 }
                 Section::Working => rows.sort_by_key(|t| (Reverse(t.created.max(t.sent)), &t.id)),
-                Section::Snoozed => rows.sort_by_key(|t| (t.snooze, &t.id)),
+                Section::Snoozed => rows.sort_by_key(|t| (t.snooze, t.ordinal)),
                 Section::Settled => rows.sort_by_key(|t| {
                     (
                         Reverse(if t.settled_at > 0 {
                             t.settled_at
                         } else {
-                            t.requested.max(t.completed).max(t.sent).max(t.updated)
+                            t.activity_at()
                         }),
                         &t.id,
                     )
                 }),
+            }
+            if section == Section::Settled {
+                // The desktop pages by settled time, then gathers only the visible members.
+                self.order
+                    .extend(rows.iter().map(|t| (section, t.id.clone())));
+                continue;
             }
             let mut groups: HashMap<&str, Vec<&Thread>> = HashMap::new();
             for &t in rows.iter().filter(|t| !t.group.is_empty()) {
@@ -448,34 +608,61 @@ fn order_keys<'a>(
         members.sort_by_key(|t| (t.created, &t.id));
         let formation = members.get(1).map_or(i64::MAX, |t| t.created);
         let first = members[0];
-        let sorted: Vec<_> = members
+        let own = members
             .iter()
             .enumerate()
             .map(|(i, t)| {
                 if pinned {
-                    (!t.pin_key.is_empty()).then(|| t.pin_key.clone())
+                    return (!t.pin_key.is_empty()).then(|| t.pin_key.clone());
+                }
+                let returned = if working && i == 0 {
+                    t.requested.max(t.completed).min(formation)
                 } else {
-                    t.active_order(working, (i == 0).then_some(formation))
+                    0
+                };
+                let anchor = returned.max(t.base());
+                if t.active_key.is_empty() || working && (t.active_at == 0 || t.active_at < anchor)
+                {
+                    None
+                } else if working {
+                    Some(t.active_key.clone().max(time_key(t.active_at + 60_000)))
+                } else {
+                    Some(t.active_key.clone())
                 }
             })
-            .collect();
-        let mut floor = if pinned && sorted.iter().all(Option::is_none) {
-            format!("~{:020}", i64::MAX - first.created)
+            .collect::<Vec<_>>();
+        let first_place = own[0].clone().or_else(|| {
+            (!pinned).then(|| {
+                let returned = if working {
+                    first.requested.max(first.completed).min(formation)
+                } else {
+                    0
+                };
+                time_key(first.base().max(returned))
+            })
+        });
+        let mut floor = if own[0].is_some() {
+            own.iter().flatten().min().cloned()
         } else {
-            sorted.iter().flatten().min().cloned().unwrap_or_default()
+            first_place.clone()
         };
         for (i, t) in members.iter().enumerate() {
-            let key = sorted[i].clone().unwrap_or_else(|| {
-                for (n, item) in sorted.iter().enumerate() {
-                    if let Some(k) = item
-                        && (pinned || members[n].active_at < t.created)
-                        && k > &floor
+            let place = if i == 0 { &first_place } else { &own[i] };
+            let key = place.clone().unwrap_or_else(|| {
+                for (n, k) in own.iter().enumerate() {
+                    if let Some(k) = k
+                        && (pinned || members[n].active_at == 0 || members[n].active_at < t.created)
+                        && floor.as_ref().is_none_or(|f| k > f)
                     {
-                        floor.clone_from(k)
+                        floor = Some(k.clone())
                     }
                 }
-                floor.push('n');
-                floor.clone()
+                if let Some(f) = &mut floor {
+                    f.push('n');
+                    f.clone()
+                } else {
+                    format!("~{:020}:{:020}", i64::MAX - first.created, t.created)
+                }
             });
             keys.insert(&t.id, key);
         }
@@ -493,12 +680,88 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn t3_waits_roll_up_across_subagents_once_and_terminate_on_cycles() {
+        let shell = json!({"threads":[
+            {"id":"parent","status":"running","snoozedUntil":"2099-07-08T00:00:00Z"},
+            {"id":"child","lineage":{"relationshipToParent":"subagent","parentThreadId":"parent"}},
+            {"id":"grandchild","lineage":{"relationshipToParent":"subagent","parentThreadId":"child"},"pendingRuntimeRequest":{"kind":"command","id":"p"},"activityRunStatus":"running"},
+            {"id":"loop","lineage":{"relationshipToParent":"subagent","parentThreadId":"loop"},"pendingRuntimeRequest":{"kind":"command","id":"p"},"activityRunStatus":"running"}
+        ]});
+        let mut s = Sidebar::from_value(&shell, true, false, 0);
+        assert!(s.child_waiting("parent"));
+        assert_eq!(s.order, vec![(Section::Active, "parent".to_string())]);
+        s.apply(&json!({"kind":"thread.removed","threadId":"grandchild"}));
+        s.sort(0);
+        assert_eq!(s.order[0].0, Section::Snoozed)
+    }
+    #[test]
+    fn t3_snooze_wakes_on_new_questions_and_background_waits_only() {
+        let base = json!({"id":"hold","snoozedUntil":"2099-07-08T00:00:00Z","snoozedAt":"2026-03-15T00:00:00Z"});
+        let mut thread = base;
+        thread["pendingRuntimeRequest"] =
+            json!({"id":"q","kind":"user_input","createdAt":"2026-03-14T00:00:00Z"});
+        assert!(Thread::parse(&thread).snooze > 0);
+        thread["pendingBackgroundTasks"] =
+            json!([{"needsUserAction":true,"needsUserActionAt":"2026-03-16T00:00:00Z"}]);
+        assert_eq!(Thread::parse(&thread).snooze, 0);
+        thread["pendingBackgroundTasks"] = json!([]);
+        thread["pendingRuntimeRequest"]["createdAt"] = json!(null);
+        assert_eq!(Thread::parse(&thread).snooze, 0);
+    }
+    #[test]
+    fn t3_background_work_holds_completion_without_allowing_a_steer() {
+        let row = json!({"id":"parent","status":"completed","latestRunId":"run",
+            "pendingBackgroundTasks":[{"kind":"command","awaited":true}]});
+        let t = Thread::parse(&row);
+        assert!(!t.busy());
+        assert_eq!(t.state(), "running");
+        assert_eq!(
+            rows(&json!({"threads":[row]}), true, 0)[0].0,
+            Section::Working
+        );
+        let done = Thread::parse(
+            &json!({"id":"a","status":"completed","pendingBackgroundTasks":[{"kind":"monitor"}]}),
+        );
+        assert_eq!(done.state(), "completed");
+    }
+    #[test]
+    fn t3_woken_group_moves_to_pinned_together() {
+        let s = json!({"threads":[
+            {"id":"hold","pinnedAt":"yes","snoozedUntil":"2099-07-08T00:00:00Z","group":{"id":"x"}},
+            {"id":"sibling","group":{"id":"x"}},
+            {"id":"ask","activityRunStatus":"running","lineage":{"parentThreadId":"hold","relationshipToParent":"subagent"},"pendingRuntimeRequest":{"kind":"command","id":"r"}}
+        ]});
+        assert_eq!(
+            rows(&s, true, 0)
+                .iter()
+                .filter(|(sec, _)| *sec == Section::Pinned)
+                .count(),
+            2
+        );
+    }
+    #[test]
+    fn t3_settled_pages_by_activity_before_grouping() {
+        let shell = json!({"threads":[
+            {"id":"new","settledOverride":"settled","latestRunStartedAt":"2026-01-05T12:00:00Z","group":{"id":"g"}},
+            {"id":"middle","settledOverride":"settled","settledAt":"2026-01-04T12:00:00Z"},
+            {"id":"old","settledOverride":"settled","latestUserMessageAt":"2026-01-02T12:00:00Z","updatedAt":"2026-01-06T12:00:00Z","group":{"id":"g"}}
+        ]});
+        let s = Sidebar::from_value(&shell, true, false, 0);
+        assert_eq!(
+            s.order
+                .iter()
+                .map(|(_, id)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["new", "middle", "old"]
+        )
+    }
+    #[test]
     fn t3_handoff_and_workflow_rows() {
         let shell = json!({"threads":[{"id":"away","handoff":{"state":"departed"}},
             {"id":"child","lineage":{"relationshipToParent":"subagent","parentThreadId":"gone"}},
             {"id":"step","lineage":{"workflowStep":true}},
             {"id":"hold","snoozedUntil":"2099-07-08T00:00:00Z"},
-            {"id":"ask","lineage":{"parentThreadId":"hold","relationshipToParent":"subagent"},"pendingRuntimeRequest":{"kind":"user_input","id":"r"}}
+            {"id":"ask","status":"running","lineage":{"parentThreadId":"hold","relationshipToParent":"subagent"},"pendingRuntimeRequest":{"kind":"user_input","id":"r"}}
         ]});
         let s = Sidebar::from_value(&shell, true, false, 0);
         assert!(s.threads["away"].detached);

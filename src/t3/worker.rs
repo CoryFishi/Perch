@@ -21,12 +21,10 @@ pub enum Event {
     ContentError(String, String),
     Complete(Outcome),
     Failed(String),
+    PatchError(String, u64, String),
 }
 fn launches(a: &Action) -> bool {
-    matches!(
-        a,
-        Action::Open(_) | Action::Start(_) | Action::Message(..) | Action::Desktop
-    )
+    matches!(a, Action::Open(_) | Action::Start(_) | Action::Message(..))
 }
 
 fn preferences(base: &Path) -> (bool, bool) {
@@ -86,10 +84,18 @@ impl Session {
             Arc::make_mut(&mut self.sidebar).sort(current())
         }
         let s = &self.sidebar;
+        let now = current();
         let states = s
             .threads
             .values()
-            .filter(|t| !t.settled && t.snooze <= current() && !t.quiet)
+            .filter(|t| {
+                (!t.settled || !t.request.is_empty())
+                    && !s.snoozed(t, now)
+                    && !t.quiet
+                    && (!t.child
+                        || t.side_chat
+                        || !t.request.is_empty() && s.child_waiting(&t.parent))
+            })
             .map(|t| (t.id.clone(), t.stamp()))
             .collect::<Vec<_>>();
         let alerts = self.baseline.advance(&states);
@@ -189,16 +195,42 @@ impl Session {
     }
 }
 
+/// Inspect a running profile without requesting permission to change it or launching T3.
+pub fn inventory() -> Result<(usize, usize, usize, usize)> {
+    let base = transport::home();
+    ensure!(transport::can_connect(&base), "T3 is offline");
+    let mut link = transport::Link::connect(&base, true)?;
+    let (working, by_sent) = preferences(&base);
+    let list = Sidebar::from_value(&link.shell()?, working, by_sent, current());
+    let config = Catalog::parse(&link.call("server.getConfig", json!({}))?);
+    let pending = list
+        .threads
+        .values()
+        .filter(|r| !r.request.is_empty())
+        .count();
+    Ok((
+        list.projects.len(),
+        list.order.len(),
+        config.models.len(),
+        pending,
+    ))
+}
+
 pub fn spawn() -> (Sender<Action>, Receiver<Event>) {
     let (tx, rx) = mpsc::channel();
     let (events, out) = mpsc::channel();
     std::thread::Builder::new()
         .name("Perch T3".into())
-        .spawn(move || run(transport::home(), rx, events))
+        .spawn(move || run(transport::home(), rx, events, transport::start_desktop))
         .expect("T3 worker");
     (tx, out)
 }
-fn run(base: PathBuf, rx: Receiver<Action>, tx: Sender<Event>) {
+pub(super) fn run(
+    base: PathBuf,
+    rx: Receiver<Action>,
+    tx: Sender<Event>,
+    mut launch: impl FnMut(Option<&str>) -> Result<()>,
+) {
     let mut session: Option<Session> = None;
     let mut view: Option<String> = None;
     let mut retry = Instant::now();
@@ -231,8 +263,15 @@ fn run(base: PathBuf, rx: Receiver<Action>, tx: Sender<Event>) {
             failure.clear();
             continue;
         }
-        if matches!(action, Some(Action::Desktop)) {
-            let _ = tx.send(match transport::start_desktop() {
+        if let Some(Action::Desktop(id)) = &action {
+            let open = || -> Result<String> {
+                ensure!(
+                    session.is_some(),
+                    "Reconnect to T3 Code to open this thread."
+                );
+                transport::local_thread_link(&base, id)
+            };
+            let _ = tx.send(match open().and_then(|url| launch(Some(&url))) {
                 Ok(()) => Event::Complete(Outcome::Desktop),
                 Err(e) => Event::Failed(e.to_string()),
             });
@@ -250,7 +289,7 @@ fn run(base: PathBuf, rx: Receiver<Action>, tx: Sender<Event>) {
                 if !transport::can_connect(&base) {
                     ensure!(requested, "T3 Code is offline.");
                     tx.send(Event::Progress("Opening T3 Code…".into())).ok();
-                    transport::start_desktop()?;
+                    launch(None)?;
                     let started = Instant::now();
                     while !transport::can_connect(&base) {
                         ensure!(
@@ -303,12 +342,19 @@ fn run(base: PathBuf, rx: Receiver<Action>, tx: Sender<Event>) {
                             if let Outcome::Started(id) = &outcome {
                                 view = Some(id.clone())
                             }
-                            server.detail_due = Instant::now();
+                            if !matches!(outcome, Outcome::Patch(..)) {
+                                server.detail_due = Instant::now();
+                            }
                             let _ = tx.send(Event::Complete(outcome));
                         }
                         Err(err) => {
-                            server.detail_due = Instant::now();
-                            let _ = tx.send(Event::Failed(err.to_string()));
+                            if let Action::Diff(id, to) = &command {
+                                let _ =
+                                    tx.send(Event::PatchError(id.clone(), *to, err.to_string()));
+                            } else {
+                                server.detail_due = Instant::now();
+                                let _ = tx.send(Event::Failed(err.to_string()));
+                            }
                         }
                     }
                 }
@@ -343,7 +389,10 @@ mod tests {
         )));
         assert!(!launches(&Action::Hide));
         assert!(!launches(&Action::Reconnect));
-        assert!(!launches(&Action::Manage("abc".into(), Organize::Stop)));
+        assert!(!launches(&Action::Manage(
+            "abc".into(),
+            Organize::Stop("run".into())
+        )));
         assert!(!launches(&Action::Reply(
             Box::default(),
             Response::Decide("accept".into())
