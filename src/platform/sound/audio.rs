@@ -150,6 +150,7 @@ impl Audio {
             sessions.into_iter().map(|(row, v)| (row.id, v)),
             id,
             level,
+            || self.current_output().is_some(),
             |volume, scalar| {
                 unsafe { volume.SetMasterVolume(scalar, ptr::null()) }.ok()?;
                 unsafe { volume.GetMasterVolume() }.ok()
@@ -283,6 +284,7 @@ fn write_group<T>(
     sessions: impl Iterator<Item = (String, T)>,
     id: &str,
     level: u8,
+    output_is_current: impl Fn() -> bool,
     mut set: impl FnMut(T, f32) -> Option<f32>,
 ) -> bool {
     let level = level.min(100);
@@ -290,12 +292,17 @@ fn write_group<T>(
     let mut verified = true;
     for (key, volume) in sessions {
         if key == id {
+            // Enumerating an app's sessions can outlast a default-device change.
+            // Revalidate immediately before each write, including the first.
+            if !output_is_current() {
+                return false;
+            }
             matched = true;
             let actual = set(volume, f32::from(level) / 100.);
             verified &= actual.and_then(percentage) == Some(level);
         }
     }
-    matched && verified
+    matched && output_is_current() && verified
 }
 
 fn grouped(sessions: impl Iterator<Item = AppVolume>) -> Vec<AppVolume> {
@@ -446,21 +453,82 @@ mod tests {
     }
 
     #[test]
+    fn app_drag_aborts_when_output_changed_during_session_scan() {
+        let scanned = [("app".to_owned(), 1)];
+        let mut writes = 0;
+        let confirmed = write_group(
+            scanned.into_iter(),
+            "app",
+            40,
+            || false,
+            |_, level| {
+                writes += 1;
+                Some(level)
+            },
+        );
+        assert_eq!(writes, 0);
+        assert!(!confirmed);
+    }
+
+    #[test]
+    fn output_change_during_write_stops_remaining_sessions_and_invalidates_readback() {
+        use std::cell::Cell;
+        for count in [1, 2] {
+            let current = Cell::new(true);
+            let mut writes = 0;
+            let sessions = (0..count).map(|n| ("app".to_owned(), n));
+            let confirmed = write_group(
+                sessions,
+                "app",
+                40,
+                || current.get(),
+                |_, level| {
+                    writes += 1;
+                    current.set(false);
+                    Some(level)
+                },
+            );
+            assert_eq!(writes, 1);
+            assert!(!confirmed);
+        }
+    }
+
+    #[test]
     fn writes_every_group_member_and_checks_actual_level() {
         let sessions = || [("one".to_owned(), 1), ("two".into(), 2), ("one".into(), 3)].into_iter();
         let mut writes = vec![];
-        assert!(write_group(sessions(), "one", 75, |key, scalar| {
-            writes.push((key, scalar));
-            Some(scalar)
-        }));
+        assert!(write_group(
+            sessions(),
+            "one",
+            75,
+            || true,
+            |key, scalar| {
+                writes.push((key, scalar));
+                Some(scalar)
+            }
+        ));
         assert_eq!(writes, [(1, 0.75), (3, 0.75)]);
-        assert!(!write_group(sessions(), "gone", 50, |_, _| panic!(
-            "unexpected write"
-        )));
-        assert!(!write_group(sessions(), "one", 70, |_, _| Some(0.0)));
-        assert!(!write_group(sessions(), "two", 0, |_, _| None));
-        assert!(write_group(sessions(), "two", 255, |_, value| (value
-            == 1.0)
-            .then_some(value)));
+        assert!(!write_group(
+            sessions(),
+            "gone",
+            50,
+            || true,
+            |_, _| panic!("unexpected write")
+        ));
+        assert!(!write_group(
+            sessions(),
+            "one",
+            70,
+            || true,
+            |_, _| Some(0.0)
+        ));
+        assert!(!write_group(sessions(), "two", 0, || true, |_, _| None));
+        assert!(write_group(
+            sessions(),
+            "two",
+            255,
+            || true,
+            |_, value| (value == 1.0).then_some(value)
+        ));
     }
 }

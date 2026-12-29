@@ -6,11 +6,10 @@ use windows::Win32::Media::Audio::{
     PlaySoundA, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_NOSTOP, SND_SYSTEM,
 };
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
-use windows::core::{HSTRING, PCSTR};
-use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-use windows_sys::core::w;
+use windows::core::PCSTR;
 
 mod audio;
+mod launch;
 mod policy;
 mod spotify;
 
@@ -140,6 +139,7 @@ fn unavailable(updates: Sender<Snapshot>) {
 
 fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
     let mut audio = audio::Audio::default();
+    let mut launcher = launch::Launcher::default();
     let mut spotify = spotify::Spotify::default();
     let mut snapshot = Snapshot::default();
     let mut sent = None;
@@ -151,7 +151,10 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
     let mut clear_error = next_audio;
     loop {
         let now = Instant::now();
-        if now >= clear_error {
+        if let Some(error) = launcher.poll(now) {
+            snapshot.error = Some(error.into());
+            clear_error = now + Duration::from_secs(5);
+        } else if now >= clear_error {
             snapshot.error = None;
         }
         if now >= next_audio {
@@ -228,10 +231,8 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
                 next_media = Instant::now() + Duration::from_millis(250);
                 result.ok_or("Spotify couldn’t confirm that action.")
             }
-            Command::OpenSpotify => open("spotify:").ok_or("Couldn’t open Spotify."),
-            Command::OpenSoundSettings => {
-                open("ms-settings:sound").ok_or("Couldn’t open Sound settings.")
-            }
+            Command::OpenSpotify => launcher.open(launch::Target::Spotify),
+            Command::OpenSoundSettings => launcher.open(launch::Target::SoundSettings),
             Command::Chime => {
                 chime();
                 continue;
@@ -240,22 +241,6 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
         snapshot.error = result.err().map(String::from);
         clear_error = Instant::now() + Duration::from_secs(5);
     }
-}
-
-fn open(uri: &'static str) -> Option<()> {
-    // Only constant Windows URIs reach this helper. No CLI process or command line.
-    let uri = HSTRING::from(uri);
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            w!("open"),
-            uri.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    ((result as isize) > 32).then_some(())
 }
 
 fn chime() {
