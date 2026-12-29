@@ -85,26 +85,24 @@ fn style(bg: Color, radius: impl Into<iced::border::Radius>) -> container::Style
     }
 }
 /// Clear enough for the blur to show, dark enough to keep text readable. The
-/// bright edge catches the light like a pane of glass.
+/// tint is slate because a black one vanishes over dark windows.
 fn glass(tint: impl Into<Background>, radius: iced::border::Radius) -> container::Style {
     container::Style {
         background: Some(tint.into()),
         border: Border::default()
             .rounded(radius)
             .width(1)
-            .color(Color::from_rgba(1., 1., 1., 0.17)),
+            .color(Color::from_rgba(1., 1., 1., 0.26)),
         ..Default::default()
     }
 }
-fn shade(a: f32) -> Color {
-    Color { a, ..PILL }
-}
+const PANE: Color = Color::from_rgba8(30, 33, 43, 0.8);
 /// Only for the bar. A gradient behind a whole panel makes every software
 /// rendered frame several times slower.
 fn sheen() -> iced::gradient::Linear {
     iced::gradient::Linear::new(iced::Radians::PI)
-        .add_stop(0., shade(0.62))
-        .add_stop(1., shade(0.76))
+        .add_stop(0., Color::from_rgba8(70, 78, 97, 0.68))
+        .add_stop(1., Color::from_rgba8(28, 31, 41, 0.78))
 }
 fn fill<'a>(body: impl Into<El<'a>>, bg: Color, radius: u32) -> container::Container<'a, Msg> {
     container(body).style(move |_| style(bg, radius))
@@ -490,8 +488,8 @@ impl App {
         base = base.push(
             container(panel)
                 .style(move |_| match (clear, expanded) {
-                    (true, true) => glass(shade(0.77), radius),
-                    (true, false) if noticed => glass(shade(0.77), radius),
+                    (true, true) => glass(PANE, radius),
+                    (true, false) if noticed => glass(PANE, radius),
                     (true, false) => style(TRANSPARENT, 0),
                     (_, false) if !noticed => style(TRANSPARENT, 0),
                     _ => style(PANEL, radius),
