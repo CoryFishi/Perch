@@ -1,4 +1,4 @@
-use crate::app::{App, Msg, Panel, Picker, Tab};
+use crate::app::{App, Directory, Msg, Panel, Picker, Tab};
 use iced::{
     Alignment::Center,
     Background, Border, Color, Element, Fill, Font,
@@ -11,11 +11,14 @@ use perch::{
     platform::{sound::Command, window::HOTKEYS},
     t3::{self, Delivery, Organize, Section},
 };
+mod agent;
 mod icons;
+mod projects;
 use icons::icon;
 mod composer;
 mod controls;
 mod detail;
+mod models;
 mod sidebar;
 
 type El<'a> = Element<'a, Msg>;
@@ -188,7 +191,8 @@ fn scroll<'a>(body: impl Into<El<'a>>, id: &'static str) -> scrollable::Scrollab
             scrollable::Scrollbar::new()
                 .width(4)
                 .scroller_width(4)
-                .margin(1),
+                .margin(1)
+                .spacing(5),
         ))
 }
 fn empty<'a>(name: &str, heading: &str, desc: &str, footer: Option<El<'a>>) -> El<'a> {
@@ -224,8 +228,10 @@ fn header<'a>(title: &str, back: Msg, extra: Option<El<'a>>) -> El<'a> {
 
 impl App {
     fn strip(&self) -> El<'_> {
-        let (running, pending) = self.counts();
-        let mut status = row![icon("t3", 23, LILAC)].spacing(8).align_y(Center);
+        let (state, running, pending) = self.activity();
+        let mut status = row![agent::face(self.settings.agent_icon, state, 26)]
+            .spacing(8)
+            .align_y(Center);
         if self.online {
             status = status.push(
                 row![
@@ -266,8 +272,8 @@ impl App {
             row![
                 fill(icon("note", 17, GREEN), iced::color!(0x1b362f), 7).center(29),
                 container(column![
-                    line(short(&track.title, 19), 12, INK).font(HEAVY),
-                    line(short(&track.artist, 21), 11, MUTED),
+                    line(short(&track.title, 24), 12, INK).font(HEAVY),
+                    line(short(&track.artist, 26), 11, MUTED),
                 ])
                 .clip(true)
                 .width(Fill)
@@ -297,7 +303,6 @@ impl App {
         } else {
             r = r.push(glyph("plus", LILAC, Some(Msg::Panel(Panel::Scratch))))
         }
-        let mic = self.audio.mic_muted;
         r = r
             .push(container(divider()).padding([0, 5]))
             .push(glyph(
@@ -312,15 +317,6 @@ impl App {
                 } else {
                     Msg::Panel(Panel::Mixer)
                 }),
-            ))
-            .push(glyph(
-                if mic == Some(true) { "off" } else { "mic" },
-                match mic {
-                    Some(true) => RED,
-                    Some(false) => GREEN,
-                    None => MUTED,
-                },
-                self.audio.toggle_mic().map(Msg::Sound),
             ))
             .push(glyph(
                 if self.panel == Panel::Compact {
@@ -373,25 +369,21 @@ impl App {
         container(button).padding([1, 9]).height(38).into()
     }
     fn body(&self) -> El<'_> {
-        let content = match self.panel {
-            Panel::Threads if self.split() => empty(
-                "chat",
-                "Pick a thread",
-                "Open a conversation on the left or start a new one in Scratch.",
-                Some(action(
-                    "plus",
-                    "New Scratch",
-                    Msg::Panel(Panel::Scratch),
-                    LILAC,
-                    DARK,
-                )),
-            ),
-            Panel::Threads => self.sidebar(),
-            Panel::Scratch => self.scratch(),
-            Panel::Thread => self.thread(),
-            Panel::Mixer => self.mixer(),
-            Panel::Settings => self.preferences(),
-            Panel::Compact => return gap(0).into(),
+        let content = if self.split()
+            && self.directory == Some(Directory::Environments)
+            && let Some(machine) = self.selected_machine()
+        {
+            self.desktop_projects(machine)
+        } else {
+            match self.panel {
+                Panel::Threads if self.split() => self.project_overview(),
+                Panel::Threads => self.sidebar(),
+                Panel::Scratch => self.scratch(),
+                Panel::Thread => self.thread(),
+                Panel::Mixer => self.mixer(),
+                Panel::Settings => self.preferences(),
+                Panel::Compact => return gap(0).into(),
+            }
         };
         if self.split() {
             row![

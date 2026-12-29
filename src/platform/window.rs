@@ -367,7 +367,21 @@ fn show_menu(hwnd: HWND) {
 // A separate test pointer lets Windows smoke tests exercise the rendered
 // controls with posted messages while the user's real mouse is in another app.
 // TrackMouseEvent otherwise queues a leave event for the physical pointer.
-unsafe extern "system" fn demo_pointer(
+fn test_pointer_enabled(integration: bool) -> bool {
+    if !std::env::args_os().any(|s| s == "--virtual-pointer") {
+        return false;
+    }
+    if !integration {
+        return true;
+    }
+    let base = crate::t3::home();
+    base.parent() == Some(std::env::temp_dir().as_path())
+        && base
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("perch-nightly-"))
+        && base.join("perch-test-only").is_file()
+}
+unsafe extern "system" fn test_pointer(
     hwnd: HWND,
     msg: u32,
     w: WPARAM,
@@ -466,8 +480,8 @@ impl Surface {
                 RegisterWindowMessageW(w!("TaskbarCreated")),
                 Ordering::Relaxed,
             );
-            if !integration && std::env::args_os().any(|s| s == "--virtual-pointer") {
-                SetWindowSubclass(hwnd, Some(demo_pointer), HOOK + 1, 0);
+            if test_pointer_enabled(integration) {
+                SetWindowSubclass(hwnd, Some(test_pointer), HOOK + 1, 0);
             }
             if integration && SetWindowSubclass(hwnd, Some(events), HOOK, 0) != 0 {
                 self.tray_ok = tray(hwnd, true);

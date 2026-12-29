@@ -66,11 +66,8 @@ pub(super) fn visual(t: &t3::Thread) -> (&'static str, Color, &'static str) {
 impl App {
     fn list_item(&self, t: &t3::Thread, nested: bool) -> El<'static> {
         let selected = self.panel == Panel::Thread && self.current == t.id;
-        let (ico, fg, state) = visual(t);
-        let mut project = self.list.project_label(&t.project).to_string();
-        if t.child {
-            project.push_str("  ·  Child")
-        }
+        let (_, fg, state) = visual(t);
+        let project = self.list.project(&t.project);
         let right: El<'_> = if t.detached {
             badge("Moved", PLATE, MUTED)
         } else if self.list.snoozed(t, chrono::Utc::now().timestamp_millis()) {
@@ -91,46 +88,88 @@ impl App {
         } else {
             &t.title
         };
-        let title = short(title, if self.split() { 26 } else { 52 });
-        let content = container(
-            column![
-                line(title, 13, if selected { LILAC } else { INK }).font(HEAVY),
-                line(short(&project, 42), 11, MUTED)
-            ]
-            .spacing(2),
-        )
-        .clip(true)
-        .width(Fill);
-        let mut items = Row::new().spacing(9).align_y(Center);
+        let mut items = Row::new().spacing(7).align_y(Center);
         if nested {
-            items = items.push(Space::new().width(9))
+            items = items.push(Space::new().width(10))
         }
-        items = items.push(icon(ico, 16, fg)).push(content).push(right);
+        let compact = t.settled && t.request.is_empty() && !self.list.child_waiting(&t.id);
+        if compact {
+            items = items
+                .push(self.project_icon(project, 16))
+                .push(
+                    container(line(
+                        short(title, if self.split() { 28 } else { 62 }),
+                        12,
+                        if selected { LILAC } else { SOFT },
+                    ))
+                    .clip(true)
+                    .width(Fill),
+                )
+                .push(right);
+        } else {
+            let name = self.list.project_label(&t.project);
+            let upper = row![
+                self.project_icon(project, 17),
+                container(line(
+                    short(name, if self.split() { 21 } else { 48 }),
+                    12,
+                    SOFT
+                ))
+                .width(Fill)
+                .clip(true),
+                right
+            ]
+            .spacing(6)
+            .align_y(Center);
+            let mut lower = row![
+                self.environment_icon(13, MUTED),
+                line(
+                    short(
+                        self.catalog.environment.name(),
+                        if self.split() { 22 } else { 42 }
+                    ),
+                    11,
+                    MUTED
+                )
+            ]
+            .align_y(Center)
+            .spacing(5);
+            if t.child {
+                lower = lower.push(label("·  Child", 11, MUTED));
+            }
+            if !t.worktree.is_empty() && !t.branch.is_empty() {
+                lower = lower
+                    .push(space())
+                    .push(icon("branch", 12, MUTED))
+                    .push(line(
+                        short(&t.branch, if self.split() { 13 } else { 27 }),
+                        11,
+                        MUTED,
+                    ))
+            }
+            let title = short(title, if self.split() { 34 } else { 62 });
+            let body = column![
+                upper,
+                line(title, 14, if selected { LILAC } else { INK }).font(HEAVY),
+                lower
+            ]
+            .width(Fill)
+            .spacing(2);
+            items = items.push(container(body).clip(true).width(Fill));
+        }
         btn(
             items,
             Some(Msg::Open(t.id.clone())),
             if selected { TINT } else { TRANSPARENT },
         )
-        .padding([7, 10])
+        .padding([if compact { 5 } else { 7 }, 10])
         .width(Fill)
         .into()
     }
     fn sidebar_rows(&self) -> El<'_> {
         let needle = self.search.trim().to_lowercase();
         let searching = !needle.is_empty() || self.attention;
-        let visible = |t: &t3::Thread| {
-            if self.attention && t.request.is_empty() {
-                return false;
-            }
-            needle.is_empty()
-                || t.title.to_lowercase().contains(&needle)
-                || t.group_name.to_lowercase().contains(&needle)
-                || self
-                    .list
-                    .project_label(&t.project)
-                    .to_lowercase()
-                    .contains(&needle)
-        };
+        let visible = |t: &t3::Thread| self.matches_thread(t, &needle);
         let mut result = Column::new().width(Fill).spacing(2);
         let mut seen = HashSet::new();
         let mut any = false;
@@ -224,7 +263,11 @@ impl App {
                     };
                     let mut heading = row![
                         icon(if hidden { "next" } else { "chevron" }, 12, MUTED),
-                        icon("folder", 14, LILAC),
+                        if folders {
+                            self.project_icon(self.list.project(&first.project), 16)
+                        } else {
+                            icon("folder", 14, LILAC)
+                        },
                         container(line(short(title, 38), 12, LILAC).font(HEAVY))
                             .clip(true)
                             .width(Fill),
@@ -269,7 +312,11 @@ impl App {
             }
             if total > threads.len() {
                 result = result.push(chip(
-                    format!("Show more in {name}"),
+                    if sec == Section::Settled {
+                        format!("Show {} more", (total - threads.len()).min(25))
+                    } else {
+                        format!("Show more in {name}")
+                    },
                     Msg::More(sec),
                     PLATE,
                     SOFT,
@@ -286,7 +333,7 @@ impl App {
                     } else {
                         "No matches"
                     },
-                    "Try a different title, group or project.",
+                    "Try a different title, environment or project.",
                     Some(chip(
                         "All threads",
                         if self.attention {
@@ -299,14 +346,32 @@ impl App {
                     )),
                 );
             }
+            if let Some(project) = self
+                .project_filter
+                .as_ref()
+                .and_then(|id| self.list.project(id))
+            {
+                return empty(
+                    "folder",
+                    "No threads here",
+                    "Start work in this project or choose another one.",
+                    Some(action(
+                        "plus",
+                        "New thread",
+                        Msg::NewIn(project.id.clone()),
+                        LILAC,
+                        DARK,
+                    )),
+                );
+            }
             if self.online {
                 return empty(
                     "inbox",
                     "Your first thread",
-                    "Send a prompt to start work in Scratch.",
+                    "Choose a project or start in Scratch.",
                     Some(action(
                         "plus",
-                        "New Scratch",
+                        "New thread",
                         Msg::Panel(Panel::Scratch),
                         LILAC,
                         DARK,
@@ -319,7 +384,7 @@ impl App {
                 "T3 will open when you send your first prompt. Music and Windows sound still work.",
                 Some(action(
                     "plus",
-                    "New Scratch",
+                    "New thread",
                     Msg::Panel(Panel::Scratch),
                     LILAC,
                     DARK,
@@ -329,15 +394,26 @@ impl App {
         scroll(container(result).padding([0, 7]), "list").into()
     }
     pub(super) fn sidebar(&self) -> El<'_> {
+        match self.directory {
+            Some(Directory::Environments) => return self.environments(false),
+            Some(Directory::Projects) => return self.project_directory(),
+            None => {}
+        }
+        let start = self
+            .project_filter
+            .as_deref()
+            .and_then(|id| self.list.project(id))
+            .map_or(Msg::Panel(Panel::Scratch), |p| Msg::NewIn(p.id.clone()));
+        let new = action("plus", "New thread", start, LILAC, DARK);
         let head = row![
             strong("Threads", 17, INK),
             space(),
-            action("plus", "Scratch", Msg::Panel(Panel::Scratch), LILAC, DARK),
+            new,
             glyph("settings", SOFT, Some(Msg::Panel(Panel::Settings)))
         ]
         .spacing(6)
         .align_y(Center);
-        let mut items = column![head].spacing(10);
+        let mut items = column![head].spacing(8);
         if self.attention {
             items = items.push(
                 btn(
@@ -355,11 +431,20 @@ impl App {
                 .width(Fill),
             )
         }
-        items = items.push(
-            field("Search threads and projects", &self.search)
+        items = items
+            .push(
+                field(
+                    if self.split() {
+                        "Search threads and projects"
+                    } else {
+                        "Search threads, projects and environments"
+                    },
+                    &self.search,
+                )
                 .id("search")
                 .on_input(Msg::Search),
-        );
+            )
+            .push(self.scopes());
         let mut body = column![container(items).padding([12, 15])];
         if !self.online {
             body = body.push(

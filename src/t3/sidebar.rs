@@ -1,3 +1,4 @@
+use super::{Favicon, ProjectIcon};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -37,12 +38,31 @@ pub struct Project {
     pub model: Value,
     pub worktree: bool,
     pub scratch: bool,
+    pub pinned: bool,
+    pub icon: ProjectIcon,
+    pub favicon: Option<Arc<Favicon>>,
     pub updated: i64,
 }
 impl Project {
-    fn parse(v: &Value) -> Self {
+    pub fn matches(&self, query: &str) -> bool {
+        query.is_empty()
+            || self.title.to_lowercase().contains(query)
+            || self.root.to_lowercase().contains(query)
+            || self.scratch && "no project scratch".contains(query)
+    }
+    pub fn parse(v: &Value) -> Self {
         let title = text(&v["title"]);
         let root = text(&v["workspaceRoot"]);
+        let scratch = v["isScratch"] == true
+            || title == "No project"
+            || root.replace('\\', "/").ends_with("/.t3/scratch");
+        let explicit = ProjectIcon::explicit(&v["projectIcon"]);
+        let favicon = (!scratch && explicit.is_none() && !root.is_empty()).then(|| {
+            Arc::new(Favicon {
+                root: root.into(),
+                path: text(&v["faviconPath"]).into(),
+            })
+        });
         Self {
             id: text(&v["id"]).into(),
             title: title.into(),
@@ -50,9 +70,14 @@ impl Project {
             model: v["defaultModelSelection"].clone(),
             worktree: v["defaultThreadEnvMode"] == "worktree",
             updated: ts(&v["updatedAt"]),
-            scratch: v["isScratch"] == true
-                || title == "No project"
-                || root.replace('\\', "/").ends_with("/.t3/scratch"),
+            scratch,
+            pinned: !v["pinnedAt"].is_null(),
+            icon: if scratch {
+                ProjectIcon::NoProject
+            } else {
+                explicit.unwrap_or_else(|| ProjectIcon::automatic(title))
+            },
+            favicon,
         }
     }
 }
@@ -64,6 +89,7 @@ pub struct Thread {
     pub project: String,
     pub worktree: String,
     pub model: String,
+    pub model_options: Value,
     pub provider: String,
     pub status: String,
     pub run: String,
@@ -159,7 +185,17 @@ impl Thread {
             project: text(&v["projectId"]).into(),
             worktree: text(&v["worktreePath"]).into(),
             model: text(&v["modelSelection"]["model"]).into(),
-            provider: text(&v["providerInstanceId"]).into(),
+            model_options: v["modelSelection"]["options"].clone(),
+            provider: [
+                &v["providerInstanceId"],
+                &v["runtime"]["providerInstanceId"],
+                &v["modelSelection"]["instanceId"],
+            ]
+            .into_iter()
+            .map(text)
+            .find(|s| !s.is_empty())
+            .unwrap_or_default()
+            .into(),
             status: status.into(),
             run: text(&v["latestRunId"]).into(),
             active_run: text(&v["activeRunId"]).into(),
@@ -343,7 +379,7 @@ impl Sidebar {
             sequence: v["snapshotSequence"].as_u64().unwrap_or_default(),
             ..Default::default()
         };
-        s.projects.sort_by_key(|p| Reverse(p.updated));
+        s.projects.sort_by_key(|p| (!p.pinned, Reverse(p.updated)));
         for row in array(&v["threads"]) {
             s.set_thread(row)
         }
@@ -371,8 +407,9 @@ impl Sidebar {
         self.projects.iter().find(|p| p.id == id)
     }
     pub fn project_label(&self, id: &str) -> &str {
-        self.project(id)
-            .map_or("Scratch", |p| if p.scratch { "Scratch" } else { &p.title })
+        self.project(id).map_or("Unknown project", |p| {
+            if p.scratch { "No project" } else { &p.title }
+        })
     }
     pub fn apply(&mut self, v: &Value) -> bool {
         let seq = v["sequence"].as_u64().unwrap_or(0);
@@ -394,7 +431,8 @@ impl Sidebar {
                 self.projects.retain(|it| it.id != p.id);
                 if v["project"]["archivedAt"].is_null() {
                     self.projects.push(p);
-                    self.projects.sort_by_key(|p| Reverse(p.updated))
+                    self.projects
+                        .sort_by_key(|p| (!p.pinned, Reverse(p.updated)))
                 }
             }
             "project.removed" => self.projects.retain(|p| p.id != text(&v["projectId"])),
@@ -679,6 +717,39 @@ fn rows(shell: &Value, working: bool, now: i64) -> Vec<(Section, String)> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn project_identity_follows_live_edits_without_losing_scratch_or_pins() {
+        let mut list = Sidebar::from_value(
+            &json!({"projects":[
+                {"id":"s","title":"No project","workspaceRoot":"C:/scratch"},
+                {"id":"a","title":"North Star","workspaceRoot":"C:/north","faviconPath":"app.ico","updatedAt":"2026-02-01T01:00:00Z"},
+                {"id":"b","title":"North Star","workspaceRoot":"C:/other","pinnedAt":"2026-01-01T01:00:00Z"},
+                {"id":"d","title":"Gone","archivedAt":"2026-02-01T01:00:00Z"}
+            ]}),
+            true,
+            false,
+            0,
+        );
+        assert_eq!(list.projects.len(), 3);
+        assert_eq!(list.projects[0].id, "b");
+        assert_eq!(list.project_label("s"), "No project");
+        assert_eq!(list.project_label("d"), "Unknown project");
+        assert!(list.project("s").unwrap().favicon.is_none());
+        let p = list.project("a").unwrap();
+        assert_eq!(p.favicon.as_ref().unwrap().path, "app.ico");
+        assert!(matches!(&p.icon, ProjectIcon::Monogram(t, _) if t == "NS"));
+        list.apply(&json!({"kind":"project.updated","project":{"id":"a","title":"Sea","workspaceRoot":"C:/north",
+            "projectIcon":{"kind":"emoji","emoji":"🌊"}}}));
+        assert_eq!(list.project_label("a"), "Sea");
+        assert!(list.project("a").unwrap().favicon.is_none());
+        assert_eq!(
+            list.project("a").unwrap().icon,
+            ProjectIcon::Emoji("🌊".into())
+        );
+        assert_eq!(list.project("b").unwrap().title, "North Star");
+        list.apply(&json!({"kind":"project.removed","projectId":"a"}));
+        assert!(list.project("a").is_none());
+    }
     #[test]
     fn t3_waits_roll_up_across_subagents_once_and_terminate_on_cycles() {
         let shell = json!({"threads":[

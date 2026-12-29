@@ -54,41 +54,46 @@ fn patch_view(patch: &str, title: &str, index: usize) -> Column<'static, Msg> {
 
 impl App {
     pub(super) fn thread(&self) -> El<'_> {
+        if self.picker == Some(Picker::Model) {
+            return self.thread_model_picker();
+        }
         let row = self.row();
         let title = row
             .map(|t| t.title.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("Thread");
         let (ico, color, state) = row.map_or(("clock", MUTED, "Loading"), visual);
-        let context = row.map_or(String::new(), |t| {
-            let project = self.list.project_label(&t.project);
-            let branch = if t.branch.is_empty() {
-                String::new()
-            } else {
-                format!("  ·  {}", t.branch)
-            };
-            format!("{project}{branch}")
-        });
+        let mut context = row![icon(ico, 13, color), label(state, 11, color)]
+            .align_y(Center)
+            .spacing(5);
+        if let Some(t) = row {
+            context = context
+                .push(Space::new().width(2))
+                .push(self.project_icon(self.list.project(&t.project), 15))
+                .push(line(
+                    short(self.list.project_label(&t.project), 16),
+                    11,
+                    SOFT,
+                ))
+                .push(Space::new().width(2))
+                .push(self.environment_icon(13, MUTED))
+                .push(line(short(self.catalog.environment.name(), 16), 11, MUTED));
+            if !t.branch.is_empty() {
+                context = context.push(icon("branch", 12, MUTED)).push(line(
+                    short(&t.branch, 16),
+                    11,
+                    MUTED,
+                ));
+            }
+        }
         let mut header = Row::new().spacing(8).align_y(Center);
         if !self.split() {
             header = header.push(glyph("back", SOFT, Some(Msg::Panel(Panel::Threads))))
         }
         header = header.push(
-            container(
-                column![
-                    line(short(title, 48), 15, INK).font(HEAVY),
-                    row![
-                        icon(ico, 13, color),
-                        label(state, 11, color),
-                        line(short(&context, 44), 11, MUTED)
-                    ]
-                    .align_y(Center)
-                    .spacing(5)
-                ]
-                .spacing(3),
-            )
-            .clip(true)
-            .width(Fill),
+            container(column![line(short(title, 48), 15, INK).font(HEAVY), context].spacing(3))
+                .clip(true)
+                .width(Fill),
         );
         if self.online {
             header = header.push(glyph("open", MUTED, Some(Msg::Desktop)))
@@ -532,7 +537,7 @@ impl App {
             body = body.push(label(&d.cwd, 12, MUTED))
         }
         if !t.model.is_empty() {
-            body = body.push(label(&t.model, 12, MUTED))
+            body = body.push(self.model_identity(&t.provider, &t.model))
         }
         if self.waiting {
             body = body.push(label(&self.progress, 12, LILAC))

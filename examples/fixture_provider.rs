@@ -125,7 +125,7 @@ fn main() {
                 json!({"rateLimits":{"primary":null,"secondary":null,"credits":null,"planType":null},"rateLimitsByLimitId":null})
             }
             "model/list" => {
-                json!({"data":[{"id":"perch-fixture","model":"perch-fixture","displayName":"Perch fixture","description":"Offline synthetic data","hidden":false,"supportedReasoningEfforts":[],"defaultReasoningEffort":"medium","isDefault":true,"inputModalities":["text"]}],"nextCursor":null})
+                json!({"data":[{"id":"perch-fixture","model":"perch-fixture","displayName":"Perch fixture","description":"Offline synthetic data","hidden":false,"supportedReasoningEfforts":[{"reasoningEffort":"low","description":"Low"},{"reasoningEffort":"medium","description":"Medium"},{"reasoningEffort":"high","description":"High"},{"reasoningEffort":"xhigh","description":"Extra High"}],"defaultReasoningEffort":"medium","isDefault":true,"inputModalities":["text"]}],"nextCursor":null})
             }
             "thread/start" | "thread/resume" | "thread/fork" => {
                 th = p["threadId"]
@@ -133,12 +133,49 @@ fn main() {
                     .map(str::to_string)
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
                 work = p["cwd"].as_str().unwrap_or("").into();
+                if let Some(parent) = home.parent()
+                    && let Ok(expected) = parent.join("sample-project").canonicalize()
+                    && PathBuf::from(&work).canonicalize().ok().as_ref() == Some(&expected)
+                {
+                    let _ = writeln!(log, "fixture received expected project folder");
+                }
                 let now = chrono::Utc::now().timestamp();
                 let thread = json!({"id":th,"sessionId":th,"projectId":null,"preview":"Perch test","ephemeral":false,"modelProvider":"fixture","createdAt":now,"updatedAt":now,
                     "status":{"type":"idle"},"path":null,"cwd":work,"cliVersion":"0.180.0","source":"cli","turns":[],"gitInfo":null});
                 json!({"thread":thread,"model":"perch-fixture","modelProvider":"fixture","cwd":work,"approvalPolicy":"on-request","approvalsReviewer":"user","sandbox":{"type":"readOnly"},"reasoningEffort":null})
             }
             "turn/start" => {
+                match (
+                    p["approvalPolicy"].as_str(),
+                    p["approvalsReviewer"].as_str(),
+                ) {
+                    (Some("on-request"), Some("auto_review")) => {
+                        let _ = writeln!(log, "fixture permissions auto");
+                    }
+                    (Some("untrusted"), Some("user")) => {
+                        let _ = writeln!(log, "fixture permissions ask first");
+                    }
+                    _ => {}
+                }
+                if let Some(effort @ ("low" | "medium" | "high" | "xhigh")) = p["effort"].as_str()
+                    && p["collaborationMode"]["settings"]["reasoning_effort"] == effort
+                {
+                    let _ = writeln!(log, "fixture effort {effort}");
+                }
+                // T3 preserves the original chat text and prepends provenance
+                // to the provider input for a launch through its MCP tools.
+                if p["input"][0]["text"]
+                    .as_str()
+                    .and_then(|s| s.split_once("\n\n"))
+                    .is_some_and(|(prefix, body)| {
+                        prefix.starts_with("[T3 Code: ")
+                            && prefix.ends_with(']')
+                            && !prefix.contains('\n')
+                            && body.eq_ignore_ascii_case("test")
+                    })
+                {
+                    let _ = writeln!(log, "fixture received exact remote keyboard text");
+                }
                 if p["input"][0]["text"]
                     .as_str()
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case("test"))

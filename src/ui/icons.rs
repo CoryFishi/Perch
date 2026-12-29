@@ -3,6 +3,30 @@ use std::{collections::HashMap, sync::OnceLock};
 
 const PATHS: &[(&str, &str)] = &[
     ("plus", "M12 5v14M5 12h14"),
+    (
+        "star",
+        "M12 2l3.1 6.5 7.2 1-5.2 5.1 1.2 7.1L12 18.3l-6.3 3.4 1.2-7.1-5.2-5.1 7.2-1z",
+    ),
+    (
+        "desktop",
+        "M4 3h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V5q0-2 2-2zM12 17v4m-5 0h10",
+    ),
+    (
+        "laptop",
+        "M4 16V6q0-2 2-2h12q2 0 2 2v10M4 16h16l2 3q.5 1-1 1H3q-1.5 0-1-1z",
+    ),
+    (
+        "server",
+        "M5 3h14q2 0 2 2v3q0 2-2 2H5q-2 0-2-2V5q0-2 2-2zm0 11h14q2 0 2 2v3q0 2-2 2H5q-2 0-2-2v-3q0-2 2-2zM7 6.5h.2M7 17.5h.2",
+    ),
+    (
+        "cloud",
+        "M6 18a5 5 0 1 1 0-10 7 7 0 0 1 13 2 4 4 0 1 1 0 8z",
+    ),
+    (
+        "scratch",
+        "M5 5H4Q2 5 2 7v1m0 4v1m0 4v1q0 2 2 2h1m4 0h2m4 0h2m4-1q1-1 1-2v-1m0-4v-1m0-4q0-2-2-2h-1m-4 0h-2M9 5h1M8 12h.1M12 12h.1M16 12h.1",
+    ),
     ("chevron", "m6 9 6 6 6-6"),
     ("up", "m6 15 6-6 6 6"),
     ("back", "m15 18-6-6 6-6"),
@@ -112,13 +136,12 @@ const PATHS: &[(&str, &str)] = &[
     ("pulse", "M2 12h4l3-8 5 16 3-8h5"),
     ("dot", "M12 5a7 7 0 1 1 0 14 7 7 0 0 1 0-14"),
     ("circle", "M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0"),
-    ("t3", "M3 5h8M7 5v14M14 5h6l-5 6h2a4 4 0 1 1-3 6"),
 ];
 pub(super) fn icon(name: &str, size: u32, color: Color) -> El<'static> {
     static HANDLES: OnceLock<HashMap<&str, svg::Handle>> = OnceLock::new();
     let handles=HANDLES.get_or_init(||PATHS.iter().map(|&(key,d)|{
-        let solid=matches!(key,"play"|"pause"|"skip"|"dot"|"stop");
-        let weight=if key=="t3"{2.7}else if key=="dots"{3.5}else{1.8};
+        let solid=matches!(key,"play"|"pause"|"skip"|"dot"|"stop"|"star");
+        let weight=if key=="dots"{3.5}else{1.8};
         let fill=if solid{"white"}else{"none"};
         let data=format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24"><path stroke="white" fill="{fill}" stroke-width="{weight}" stroke-linecap="round" stroke-linejoin="round" d="{d}"/></svg>"#);
         (key,svg::Handle::from_memory(data.into_bytes()))

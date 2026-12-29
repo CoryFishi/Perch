@@ -1,4 +1,4 @@
-use crate::settings::Settings;
+use crate::settings::{AgentIcon, Settings};
 use iced::{
     Task,
     widget::{operation, text_editor},
@@ -16,11 +16,22 @@ use std::{
     time::Duration,
 };
 
+mod drafts;
+use drafts::{DraftKey, SavedDraft};
 mod events;
+mod models;
+mod remote;
 mod runtime;
 #[cfg(test)]
 mod tests;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activity {
+    Idle,
+    Working,
+    Attention,
+    Offline,
+}
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
     #[default]
@@ -40,13 +51,27 @@ pub enum Tab {
     Manage,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Directory {
+    Environments,
+    Projects,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Picker {
+    Environment,
     Project,
     Model,
-    Mode,
     Output,
+    Agent,
     Shortcut,
 }
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum ModelScope {
+    #[default]
+    All,
+    Favorites,
+    Profile(String),
+}
+
 #[derive(Debug, Clone)]
 pub enum Msg {
     Attached(iced::window::Id, usize),
@@ -61,6 +86,15 @@ pub enum Msg {
     Open(String),
     Tab(Tab),
     Search(String),
+    Browse(Option<Directory>),
+    BrowseMachine(String),
+    OpenInDesktop(String, Option<String>),
+    FindProject(String),
+    Scope(Option<String>),
+    NewIn(String),
+    NewOn(String, Option<String>),
+    OpenStarted(String),
+    AllowRetry,
     Filter(String),
     More(t3::Section),
     PatchPage(usize),
@@ -69,9 +103,10 @@ pub enum Msg {
     Edit(text_editor::Action),
     Picker(Option<Picker>),
     Project(Option<String>),
-    Model(Option<usize>),
-    Mode(&'static str),
-    Plan,
+    Profile(ModelScope),
+    Model(Option<(String, String)>),
+    Effort(t3::EffortChoice),
+    Mode(t3::PermissionMode),
     Worktree,
     BaseRef(String),
     T3(t3::Event),
@@ -92,6 +127,7 @@ pub enum Msg {
     Sound(sound::Command),
     Floating(bool),
     Chime,
+    AgentIcon(AgentIcon),
     Shortcut(usize),
     Clear,
     Fade(u64),
@@ -152,12 +188,19 @@ pub struct App {
     pub tab: Tab,
     pub picker: Option<Picker>,
     pub search: String,
+    pub directory: Option<Directory>,
+    pub remote: Option<String>,
+    pub machines: remote::RemoteState,
+    pub project_query: String,
+    pub project_filter: Option<String>,
     pub filter: String,
+    pub model_scope: ModelScope,
     pub folded: HashSet<String>,
     pub limits: HashMap<t3::Section, usize>,
     pub attention: bool,
     pub current: String,
     pub list: Arc<t3::Sidebar>,
+    pub artwork: HashMap<Arc<t3::Favicon>, iced::widget::image::Handle>,
     pub catalog: Arc<t3::Catalog>,
     pub detail: Option<Arc<t3::Detail>>,
     pub online: bool,
@@ -180,9 +223,11 @@ pub struct App {
     pub t3: Option<Sender<t3::Action>>,
     pub sound: Option<Sender<sound::Command>>,
     generation: u64,
-    draft: String,
-    drafts: HashMap<String, text_editor::Content>,
-    sending: Option<(String, String)>,
+    reply: Option<String>,
+    drafts: HashMap<DraftKey, SavedDraft>,
+    sending: Option<drafts::PendingSend>,
+    reply_efforts: HashMap<String, t3::EffortChoice>,
+    explicit_model: bool,
     pending_patch: Option<(String, u64)>,
     initial_tab: bool,
     settings_from: Option<Panel>,
@@ -192,7 +237,6 @@ impl App {
         Self {
             settings,
             demo,
-            folded: HashSet::from(["Settled".into()]),
             connection: "Connecting to T3…".into(),
             ..Default::default()
         }
@@ -210,7 +254,20 @@ impl App {
                 .is_some_and(|d| d.logical_width() >= 812)
             && matches!(self.panel, Panel::Threads | Panel::Thread | Panel::Scratch)
     }
+    fn choosing_launch_model(&self) -> bool {
+        self.panel == Panel::Scratch && self.picker == Some(Picker::Model)
+    }
+    pub fn wide_model_picker(&self) -> bool {
+        self.choosing_launch_model()
+            && self
+                .surface
+                .display
+                .is_none_or(|d| d.logical_width() >= if self.split() { 988 } else { 690 })
+    }
     pub fn dimensions(&self) -> (u32, u32) {
+        if self.wide_model_picker() {
+            return if self.split() { (976, 626) } else { (678, 510) };
+        }
         match self.panel {
             Panel::Compact => (
                 462,
@@ -222,7 +279,7 @@ impl App {
             ),
             Panel::Settings => (476, 474),
             Panel::Mixer => (486, 514),
-            Panel::Scratch if !self.split() => (502, if self.picker.is_some() { 510 } else { 358 }),
+            Panel::Scratch if !self.split() => (502, if self.picker.is_some() { 510 } else { 428 }),
             _ if self.split() => (800, 626),
             _ => (502, 606),
         }
@@ -237,15 +294,6 @@ impl App {
             self.hidden || fullscreen && self.panel == Panel::Compact,
             focus,
         );
-    }
-    fn switch_draft(&mut self, key: String) {
-        if self.draft != key {
-            let old = std::mem::replace(&mut self.draft, key.clone());
-            if !self.editor.text().is_empty() {
-                self.drafts.insert(old, std::mem::take(&mut self.editor));
-            }
-            self.editor = self.drafts.remove(&key).unwrap_or_default();
-        }
     }
     fn reading_thread(&self) -> bool {
         self.panel == Panel::Thread || self.settings_from == Some(Panel::Thread)
@@ -272,14 +320,17 @@ impl App {
             self.invalidate_detail();
         }
         if panel == Panel::Scratch {
-            self.switch_draft(String::new());
+            self.switch_reply(None);
             if !matches!(self.panel, Panel::Scratch | Panel::Settings)
                 && self.editor.text().trim().is_empty()
             {
-                self.launch = t3::Launch::default();
+                self.reset_composer();
             }
         }
         self.panel = panel;
+        self.directory = None;
+        self.remote = None;
+        self.project_query.clear();
         self.picker = None;
         self.hidden = false;
         self.alert = None;
@@ -290,7 +341,7 @@ impl App {
         self.goto(Panel::Thread);
         self.invalidate_detail();
         self.current = id.clone();
-        self.switch_draft(id.clone());
+        self.switch_reply(Some(id.clone()));
         self.tab = Tab::Chat;
         self.initial_tab = true;
         self.dispatch(t3::Action::Open(id))
@@ -302,6 +353,29 @@ impl App {
         self.patch_error.clear();
         self.patch_page = 0;
         self.pending_patch = None;
+    }
+    pub fn matches_thread(&self, thread: &t3::Thread, query: &str) -> bool {
+        if self.attention && thread.request.is_empty()
+            || self
+                .project_filter
+                .as_ref()
+                .is_some_and(|id| *id != thread.project)
+        {
+            return false;
+        }
+        query.is_empty()
+            || thread.title.to_lowercase().contains(query)
+            || thread.group_name.to_lowercase().contains(query)
+            || self
+                .catalog
+                .environment
+                .name()
+                .to_lowercase()
+                .contains(query)
+            || self
+                .list
+                .project(&thread.project)
+                .is_some_and(|p| p.matches(query))
     }
     pub fn row(&self) -> Option<&t3::Thread> {
         self.list.threads.get(&self.current).map(|t| t.as_ref())
@@ -318,12 +392,18 @@ impl App {
     pub fn editable(&self) -> bool {
         self.row().is_some_and(t3::Thread::can_message)
     }
-    pub fn counts(&self) -> (usize, usize) {
+    pub fn activity(&self) -> (Activity, usize, usize) {
+        if !self.online {
+            return (Activity::Offline, 0, 0);
+        }
         let mut busy = 0;
         let mut pending = 0;
         let now = chrono::Utc::now().timestamp_millis();
         for thread in self.list.threads.values() {
-            if thread.detached || thread.settled || self.list.snoozed(thread, now) {
+            if thread.detached
+                || (thread.settled && thread.request.is_empty())
+                || self.list.snoozed(thread, now)
+            {
                 continue;
             }
             if !thread.request.is_empty() {
@@ -333,7 +413,19 @@ impl App {
                 busy += 1
             }
         }
-        (busy, pending)
+        let failed = self
+            .alert
+            .as_ref()
+            .and_then(|(id, _)| self.list.threads.get(id))
+            .is_some_and(|t| t.state() == "failed");
+        let state = if pending > 0 || failed {
+            Activity::Attention
+        } else if busy > 0 {
+            Activity::Working
+        } else {
+            Activity::Idle
+        };
+        (state, busy, pending)
     }
     fn dispatch(&mut self, action: t3::Action) {
         if let Some(tx) = &self.t3
@@ -353,39 +445,64 @@ impl App {
     }
     fn send(&mut self, how: t3::Delivery) {
         let body = self.editor.text();
-        if self.waiting || body.trim().is_empty() {
+        if self.waiting
+            || self.remote.is_some()
+            || self.picker == Some(Picker::Environment)
+            || body.trim().is_empty()
+        {
             return;
         }
+        let mut reply_effort = None;
         let action = match self.panel {
-            Panel::Scratch => t3::Action::Start(t3::Launch {
-                text: body.clone(),
-                ..self.launch.clone()
-            }),
+            Panel::Scratch => {
+                if let Some(origin) = &self.launch.remote {
+                    if origin.submitted() {
+                        self.error =
+                            "Check T3 for this thread before allowing another attempt.".into();
+                        return;
+                    }
+                    if !self.can_send_remote() {
+                        self.error =
+                            "Refresh the remote machine and choose a destination again.".into();
+                        return;
+                    }
+                } else if let Err(reason) = self.launch.check_environment(&self.catalog) {
+                    self.error = reason.to_string();
+                    return;
+                }
+                t3::Action::Start(t3::Launch {
+                    text: body.clone(),
+                    environment: if self.launch.remote.is_some() {
+                        self.launch.environment.clone()
+                    } else {
+                        self.catalog.environment.id.clone()
+                    },
+                    ..self.launch.clone()
+                })
+            }
             Panel::Thread if self.editable() && self.tab == Tab::Chat => {
-                t3::Action::Message(self.current.clone(), how, body.clone())
+                if !matches!(how, t3::Delivery::Steer(_)) {
+                    reply_effort = self.reply_efforts.get(&self.current).cloned();
+                }
+                t3::Action::Message(
+                    self.current.clone(),
+                    how,
+                    body.clone(),
+                    reply_effort.clone(),
+                )
             }
             _ => return,
         };
         self.waiting = true;
-        self.sending = Some((self.draft.clone(), body));
+        self.sending = Some(drafts::PendingSend {
+            key: self.draft_key(),
+            body,
+            remote: self.remote_draft(),
+            reply_effort,
+        });
         self.error.clear();
         self.progress = "Sending…".into();
         self.dispatch(action);
-    }
-    fn clear_sent(&mut self) {
-        if let Some((key, body)) = self.sending.take() {
-            if key == self.draft {
-                if self.editor.text() == body {
-                    self.editor = text_editor::Content::new()
-                }
-            } else if self
-                .drafts
-                .get(&key)
-                .is_some_and(|content| content.text() == body)
-            {
-                self.drafts.remove(&key);
-            }
-        }
     }
     fn respond(&mut self, epoch: u64, response: t3::Response) {
         if self.review.epoch != epoch || !self.review_allowed() {

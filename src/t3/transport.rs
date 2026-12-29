@@ -33,12 +33,33 @@ pub fn desktop() -> Option<PathBuf> {
     .map(|f| dir.join(f))
     .find(|p| p.is_file())
 }
-fn thread_link(environment: &str, id: &str) -> Result<String> {
+pub(super) fn thread_link(environment: &str, id: &str) -> Result<String> {
     ensure!(
-        valid_id(environment) && valid_id(id),
+        valid_id(environment) && valid_thread_id(id),
         "Open this thread from T3 Code."
     );
     Ok(format!("t3code://threads/{environment}/{id}"))
+}
+
+pub(super) fn desktop_destination(
+    catalog: &super::Catalog,
+    environment: &str,
+    thread: Option<&str>,
+) -> Result<Option<String>> {
+    let machine = catalog
+        .linked
+        .iter()
+        .find(|e| e.id == environment && e.id != catalog.environment.id)
+        .context("This machine is no longer available. Refresh Environments.")?;
+    let Some(id) = thread else { return Ok(None) };
+    ensure!(
+        machine
+            .projects
+            .iter()
+            .any(|p| p.threads.iter().any(|t| t.id == id)),
+        "This thread changed. Refresh Environments."
+    );
+    thread_link(&machine.id, id).map(Some)
 }
 
 pub(super) fn local_thread_link(base: &Path, id: &str) -> Result<String> {
@@ -101,6 +122,33 @@ fn session(base: &Path, read_only: bool) -> Result<String> {
         },
         "--token-only",
     ]);
+    issue(cmd)
+}
+
+/// MCP and the desktop websocket have separate session audiences. Keep the
+/// remote client short-lived and limited to reading and operating threads.
+pub(super) fn remote_session(base: &Path) -> Result<String> {
+    let mut cmd = command(base);
+    cmd.args([
+        "auth",
+        "session",
+        "issue",
+        "--subject",
+        "mcp-client",
+        "--scope",
+        "orchestration:read",
+        "--scope",
+        "orchestration:operate",
+        "--ttl",
+        "10m",
+        "--label",
+        "Perch remote threads",
+        "--token-only",
+    ]);
+    issue(cmd)
+}
+
+fn issue(mut cmd: Command) -> Result<String> {
     let out = cmd.output().map_err(|_| anyhow::anyhow!(CLI_ERROR))?;
     ensure!(out.status.success(), CLI_ERROR);
     let key = String::from_utf8(out.stdout).map_err(|_| anyhow::anyhow!(CLI_ERROR))?;
@@ -155,6 +203,7 @@ pub struct Link {
     pub port: u16,
     pub broken: bool,
     generation: String,
+    pub(super) artwork: Option<super::artwork::Artwork>,
 }
 impl Link {
     pub fn connect(base: &Path, read_only: bool) -> Result<Self> {
@@ -194,6 +243,7 @@ impl Link {
             port,
             broken: false,
             generation: super::actions::uid(),
+            artwork: None,
         })
     }
     pub(super) fn get(&self, path: &str) -> Result<Value> {
@@ -229,7 +279,7 @@ impl Link {
         Ok(s)
     }
     pub fn detail(&mut self, id: &str) -> Result<super::Detail> {
-        ensure!(valid_id(id), "Invalid T3 thread reference.");
+        ensure!(valid_thread_id(id), "Invalid T3 thread reference.");
         let raw = self.get(&format!(
             "/api/orchestration/threads/{id}/bounded?deferWork=1"
         ))?;
@@ -331,6 +381,11 @@ impl Link {
                 self.broken = true;
                 bail!("T3 ended the sidebar subscription. Reconnecting…")
             }
+            Some("Exit")
+                if self
+                    .artwork
+                    .as_mut()
+                    .is_some_and(|icons| icons.receive(&msg)) => {}
             Some("Exit") => return Ok(Some(msg)),
             Some("Defect" | "ClientProtocolError") => {
                 self.broken = true;
@@ -341,6 +396,14 @@ impl Link {
         Ok(None)
     }
     pub fn poll(&mut self) -> Result<()> {
+        // Icon lookups piggyback on the shell connection. They must never wait
+        // synchronously for a response or consume another command's result.
+        if let Some(key) = self.artwork.as_mut().and_then(|icons| icons.next()) {
+            let id = self.request("assets.createUrl", key.request())?;
+            if let Some(icons) = self.artwork.as_mut() {
+                icons.sent(id, key);
+            }
+        }
         self.read().map(|_| ())
     }
     pub fn call(&mut self, name: &str, input: Value) -> Result<Value> {
@@ -372,6 +435,13 @@ impl Link {
         bail!("No confirmation from T3. Check the thread before trying again.")
     }
 }
+pub(super) fn valid_thread_id(id: &str) -> bool {
+    valid_id(id)
+        || id
+            .strip_prefix("mcp:launch:")
+            .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 256
@@ -394,6 +464,34 @@ mod tests {
             assert!(thread_link(input, "thread").is_err());
         }
     }
+    #[test]
+    fn desktop_shortcut_is_bound_to_the_saved_machine_and_thread() {
+        use crate::t3::{Catalog, DesktopProject, DesktopThread, Environment};
+        let mut catalog = Catalog::default();
+        catalog.environment.id = "local".into();
+        catalog.linked.push(Environment {
+            id: "remote".into(),
+            projects: vec![DesktopProject {
+                threads: vec![DesktopThread {
+                    id: "thread-54".into(),
+                    title: "Draft".into(),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let destination = |env, id| desktop_destination(&catalog, env, id);
+        assert_eq!(
+            destination("remote", Some("thread-54")).unwrap().as_deref(),
+            Some("t3code://threads/remote/thread-54")
+        );
+        assert!(destination("remote", None).unwrap().is_none());
+        assert!(destination("remote", Some("new")).is_err());
+        assert!(destination("local", Some("thread-54")).is_err());
+        assert!(destination("missing", None).is_err());
+        assert!(destination("remote", Some("thread-54?prompt=data")).is_err());
+    }
+
     #[test]
     fn repository_enrichment_never_supersedes_thread_updates() {
         let refresh = json!({"kind":"snapshot","resolvedRepositoryIdentityRoots":[],
@@ -426,6 +524,67 @@ mod tests {
         assert!(shell["threads"].is_array());
     }
     #[test]
+    #[ignore = "read-only environment and icon check on a running T3 instance"]
+    fn t3_read_only_project_artwork() -> Result<()> {
+        use crate::t3::{Catalog, Event, Sidebar, artwork::Artwork};
+        let mut link = Link::connect(&home(), true)?;
+        let cfg = link.call("server.getConfig", json!({}))?;
+        let mut catalog = Catalog::parse(&cfg);
+        assert!(!catalog.environment.id.is_empty() && !catalog.environment.label.is_empty());
+        if cfg["environment"]["capabilities"]["peerLinks"] == true {
+            catalog.add_links(&link.call("peerLinks.names", json!({}))?);
+        }
+        let list = Sidebar::from_value(
+            &link.shell()?,
+            true,
+            false,
+            chrono::Utc::now().timestamp_millis(),
+        );
+        let keys: std::collections::HashSet<_> = list
+            .projects
+            .iter()
+            .filter_map(|p| p.favicon.clone())
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        link.artwork = Artwork::start(link.port, tx);
+        link.artwork.as_mut().unwrap().sync(&list.projects);
+        link.subscribe(&list)?;
+        let start = Instant::now();
+        let mut interleaved = false;
+        let mut finished = 0;
+        let mut images = 0;
+        while finished < keys.len() {
+            ensure!(
+                start.elapsed() < Duration::from_secs(30),
+                "Icon responses timed out"
+            );
+            link.poll()?;
+            if !interleaved {
+                interleaved = true;
+                let other = link.call("server.getConfig", json!({}))?;
+                ensure!(
+                    other["environment"] == cfg["environment"],
+                    "Concurrent RPC failed"
+                );
+            }
+            while let Ok(Event::Artwork(key, image)) = rx.try_recv() {
+                assert!(keys.contains(&key));
+                finished += 1;
+                if let Some(icon) = image {
+                    assert!(icon.width() <= 64 && icon.height() <= 64);
+                    images += 1;
+                }
+            }
+        }
+        println!(
+            "Local environment, {} linked, {} projects, {images} images, {} monograms",
+            catalog.linked.len(),
+            list.projects.len(),
+            finished - images
+        );
+        Ok(())
+    }
+    #[test]
     #[ignore = "read-only inventory on a running T3 instance"]
     fn t3_read_only_inventory() {
         let mut link = Link::connect(&home(), true).unwrap();
@@ -434,6 +593,64 @@ mod tests {
         let now = chrono::Utc::now().timestamp_millis();
         let sidebar = crate::t3::Sidebar::from_value(&shell, true, false, now);
         let cfg = link.call("server.getConfig", json!({})).unwrap();
+        let catalog = crate::t3::Catalog::parse(&cfg);
+        for p in &catalog.profiles {
+            let source = crate::t3::array(&cfg["providers"])
+                .iter()
+                .find(|v| v["instanceId"] == p.id)
+                .unwrap();
+            if let Some(display) = source["displayName"]
+                .as_str()
+                .filter(|v| !v.trim().is_empty())
+            {
+                assert_eq!(p.name, display.trim());
+            }
+            let prefs = &cfg["settings"]["providerModelPreferences"][&p.id];
+            let rows = catalog
+                .models
+                .iter()
+                .filter(|m| m.provider == p.id && !m.hidden)
+                .collect::<Vec<_>>();
+            assert!(rows.iter().all(|m| {
+                m.selection["instanceId"] == p.id
+                    && !crate::t3::array(&prefs["hiddenModels"])
+                        .iter()
+                        .any(|slug| slug == &m.slug)
+            }));
+            println!(
+                "Profile {}: {} visible, {} starred, {} with reasoning options",
+                p.initials,
+                rows.len(),
+                rows.iter().filter(|m| m.favorite).count(),
+                rows.iter().filter(|m| m.effort.is_some()).count()
+            );
+        }
+        let mut with_default = 0;
+        for project in &sidebar.projects {
+            let value = &project.model;
+            let Some(control) = catalog
+                .model(
+                    value["instanceId"].as_str().unwrap_or_default(),
+                    value["model"].as_str().unwrap_or_default(),
+                )
+                .and_then(|m| m.effort.as_ref())
+            else {
+                continue;
+            };
+            if let Some(saved) = crate::t3::array(&value["options"])
+                .iter()
+                .find(|o| o["id"] == control.id)
+                && control.levels.iter().any(|l| l.value == saved["value"])
+            {
+                assert!(
+                    control
+                        .selected(&value["options"], None)
+                        .is_some_and(|l| l.value == saved["value"])
+                );
+                with_default += 1;
+            }
+        }
+        println!("Verified {with_default} stored project effort levels.");
         println!(
             "Verified {} project rows, {} sidebar entries and {} providers",
             sidebar.projects.len(),

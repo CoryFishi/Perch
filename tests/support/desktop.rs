@@ -57,6 +57,10 @@ impl Desktop {
         self.start(
             if demo {
                 " --demo --virtual-pointer"
+            } else if overrides.iter().any(|(name, path)| {
+                *name == "T3CODE_HOME" && path.join("perch-test-only").is_file()
+            }) {
+                " --virtual-pointer"
             } else {
                 ""
             },
@@ -81,7 +85,11 @@ impl Desktop {
         // exact Cargo binary and fixed switches. No command interpreter.
         let exe = if std::env::var("PERCH_TEST_PACKAGE").as_deref() == Ok("1") {
             let path = concat!(env!("CARGO_MANIFEST_DIR"), r"\dist\Perch.exe");
-            let built = concat!(env!("CARGO_MANIFEST_DIR"), r"\target\release\perch.exe");
+            let built = if cfg!(debug_assertions) {
+                concat!(env!("CARGO_MANIFEST_DIR"), r"\target\release\perch.exe")
+            } else {
+                env!("CARGO_BIN_EXE_perch")
+            };
             assert!(
                 std::fs::read(path).unwrap() == std::fs::read(built).unwrap(),
                 "The portable executable must match the local release build"

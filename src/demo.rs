@@ -1,5 +1,5 @@
 //! The explicit --demo process never connects to T3 or Windows audio.
-use crate::app::{App, Msg, Panel, Picker, Tab};
+use crate::app::{App, Directory, Msg, Panel, Picker, Tab};
 use iced::futures::channel::mpsc::UnboundedSender;
 use perch::{
     platform::sound as audio,
@@ -26,14 +26,39 @@ const DIFF: &str = "diff --git a/src/sync.rs b/src/sync.rs
 pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
     let now = chrono::Utc::now().timestamp_millis();
     let mut list = t3::Sidebar::default();
-    for name in ["Atlas", "Orbit", "Scratch"] {
-        list.projects.push(t3::Project {
-            id: name.into(),
-            title: name.into(),
-            root: format!(r"C:\Projects\{name}"),
-            scratch: name == "Scratch",
-            ..Default::default()
-        });
+    for (name, icon) in [
+        ("Atlas", json!(null)),
+        (
+            "Orbit",
+            json!({"kind":"lucide","name":"orbit","color":"orange"}),
+        ),
+        ("Scratch", json!(null)),
+        ("Relay", json!({"kind":"emoji","emoji":"🧰"})),
+        (
+            "Garden notes",
+            json!({"kind":"monogram","text":"GN","color":"green"}),
+        ),
+        ("Northwind", json!(null)),
+    ] {
+        list.projects.push(t3::Project::parse(&json!({
+            "id":name,"title":name,"isScratch":name=="Scratch",
+            "workspaceRoot":format!(r"C:\Projects\{name}"),
+            "projectIcon":icon
+        })));
+    }
+    if scene == "projects" {
+        for name in [
+            "Sidecar",
+            "Telescope",
+            "Sketchbook",
+            "Beacon",
+            "Pocket radio",
+            "Notebook",
+        ] {
+            list.projects.push(t3::Project::parse(&json!({
+                "id":name,"title":name,"workspaceRoot":format!(r"C:\Projects\{name}")
+            })));
+        }
     }
     let mut details = HashMap::new();
     for (i,(title,project,status,body)) in [
@@ -49,7 +74,7 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
         let id=i.to_string();
         let grouped=matches!(i,2|3);
         let row=t3::Thread{
-            id:id.clone(),title:title.into(),project:project.into(),model:"Codex".into(),branch:"main".into(),pinned:i<2,
+            id:id.clone(),title:title.into(),project:project.into(),provider:"codex".into(),model:"gpt-6.3-astra".into(),branch:"main".into(),pinned:i<2,
             pin_key:id.clone(),created:now-i as i64*60000,updated:now-i as i64*60000,
             group:if grouped{"a".into()}else{String::new()},group_name:if grouped{"Search refresh".into()}else{String::new()},
             active_run:if matches!(status,"running"|"waiting"){format!("run-{id}")}else{String::new()},
@@ -75,12 +100,128 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
         details.insert(id.clone(),d);
         list.threads.insert(id,Arc::new(row));
     }
+    if scene == "activity" {
+        list.working = true;
+        for (id, row) in list.threads.iter_mut() {
+            let t = Arc::make_mut(row);
+            t.pinned = false;
+            t.snooze = 0;
+            t.group.clear();
+            t.group_name.clear();
+            t.request.clear();
+            t.status = if id == "2" { "running" } else { "completed" }.into();
+            if id != "2" {
+                t.active_run.clear();
+            }
+            t.settled = !matches!(id.as_str(), "0" | "1" | "2");
+            if id == "2" {
+                t.project = "Relay".into();
+            }
+        }
+    }
+    if matches!(scene, "idle" | "working") {
+        for thread in list.threads.values_mut() {
+            let t = Arc::make_mut(thread);
+            if !t.request.is_empty() || scene == "idle" {
+                t.request.clear();
+                t.request_kind.clear();
+                t.active_run.clear();
+                t.status = "completed".into();
+            }
+        }
+    }
     list.sort(now);
     app.online = true;
     app.connection.clear();
-    app.catalog = Arc::new(t3::Catalog::parse(
-        &json!({"providers":[{"instanceId":"codex","displayName":"Codex","models":[{"slug":"gpt-5.5","name":"GPT-5.5","isDefault":true},{"slug":"gpt-5.4-mini","name":"GPT-5.4 mini"}]}]}),
-    ));
+    let levels = json!([
+        {"id":"low","label":"Low"},{"id":"medium","label":"Medium","isDefault":true},
+        {"id":"high","label":"High"},{"id":"xhigh","label":"Extra High"},
+        {"id":"max","label":"Max"},{"id":"ultra","label":"Ultra"},
+        {"id":"persistent","label":"Persistent"}
+    ]);
+    let codex = json!({"optionDescriptors":[{"id":"reasoningEffort","type":"select","label":"Reasoning","options":levels}]});
+    let claude = json!({"optionDescriptors":[{"id":"effort","type":"select","label":"Reasoning","options":&levels.as_array().unwrap()[..5]}]});
+    let mut shared_models = json!([
+        {"slug":"opus-5-6","name":"Claude Opus 5.6"},
+        {"slug":"sonnet-5-6","name":"Claude Sonnet 5.6"},
+        {"slug":"opus-5-5","name":"Claude Opus 5.5"},
+        {"slug":"sonnet-5-5","name":"Claude Sonnet 5.5"},
+        {"slug":"fable-5-2","name":"Claude Fable 5.2"},
+        {"slug":"haiku-5-5","name":"Claude Haiku 5.5"}
+    ]);
+    for model in shared_models.as_array_mut().unwrap() {
+        model["capabilities"] = claude.clone();
+    }
+    app.catalog = Arc::new(t3::Catalog::parse(&json!({
+        "environment":{"environmentId":"local","label":"Studio","platform":{"machine":"desktop"}},
+        "settings":{"favorites":[{"provider":"personal","model":"opus-5-6"},{"provider":"claudeAgent","model":"sonnet-5-5"}]},
+        "providers":[
+            {"driver":"codex","instanceId":"codex","displayName":"Codex","accentColor":"#7c3aed",
+                "models":[{"slug":"gpt-6.3-astra","name":"GPT-6.3-Astra","isDefault":true,"capabilities":codex},{"slug":"gpt-5.4-mini","name":"GPT-5.4 mini"}]},
+            {"driver":"claudeAgent","instanceId":"personal","displayName":"Claude (Personal)","accentColor":"#ff00ed","models":shared_models},
+            {"driver":"claudeAgent","instanceId":"claudeAgent","displayName":"Claude (Work)","accentColor":"#ffde00","models":shared_models},
+            {"driver":"antigravity","instanceId":"antigravity","displayName":"Antigravity","accentColor":"#00ff06",
+                "models":[{"slug":"gemini","name":"Gemini"}]}
+        ]
+    })));
+    for (id, label, machine, n) in [
+        ("lab", "Workshop", "server", 5),
+        ("air", "Travel laptop", "laptop", 3),
+    ] {
+        let projects = list
+            .projects
+            .iter()
+            .take(n)
+            .map(|p| {
+                let threads = list
+                    .order
+                    .iter()
+                    .filter_map(|(_, key)| {
+                        let t = &list.threads[key];
+                        (t.project == p.id).then(|| t3::DesktopThread {
+                            id: t.id.clone(),
+                            title: t.title.clone(),
+                        })
+                    })
+                    .collect();
+                t3::DesktopProject {
+                    id: p.id.clone(),
+                    title: p.title.clone(),
+                    icon: p.icon.clone(),
+                    threads,
+                }
+            })
+            .collect();
+        Arc::make_mut(&mut app.catalog)
+            .linked
+            .push(t3::Environment {
+                id: id.into(),
+                label: label.into(),
+                machine: machine.into(),
+                projects,
+            });
+    }
+    let mut peer = (*app.catalog).clone();
+    peer.environment = peer.linked[0].clone();
+    peer.linked.clear();
+    peer.default = serde_json::Value::Null;
+    let live = Arc::new(t3::RemoteWorkspace {
+        host: "local".into(),
+        catalog: peer,
+        projects: list
+            .projects
+            .iter()
+            .filter(|p| !p.scratch)
+            .take(5)
+            .cloned()
+            .map(|mut project| {
+                project.root = format!("/home/studio/{}", project.title);
+                project
+            })
+            .collect(),
+    });
+    Arc::make_mut(&mut app.catalog).peers.insert("lab".into());
+    app.machines.live.insert("lab".into(), live.clone());
     app.list = Arc::new(list.clone());
     if scene == "edit" {
         let native = json!({"driver":"codex","nativeId":"edit","strength":"strong"});
@@ -132,15 +273,32 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
     };
     app.audio = Arc::new(snapshot.clone());
     match scene {
-        "list" => app.panel = Panel::Threads,
-        "review" | "question" | "chat" | "manage" | "diff" | "confirm" | "edit" => {
+        "list" | "activity" => app.panel = Panel::Threads,
+        "environments" | "desktop-projects" | "projects" | "filtered" => {
+            app.panel = Panel::Threads;
+            match scene {
+                "environments" => app.directory = Some(Directory::Environments),
+                "desktop-projects" => {
+                    app.directory = Some(Directory::Environments);
+                    app.remote = Some("lab".into());
+                }
+                "projects" => app.directory = Some(Directory::Projects),
+                _ => app.project_filter = Some("Atlas".into()),
+            }
+        }
+        "review" | "question" | "chat" | "followup" | "effort" | "manage" | "diff" | "confirm"
+        | "edit" => {
             let id = match scene {
                 "question" => "1",
-                "chat" | "manage" => "2",
+                "chat" | "effort" | "manage" => "2",
+                "followup" => "3",
                 _ => "0",
             };
             let _ = app.update(Msg::Open(id.into()));
             let _ = app.update(Msg::T3(Event::Content(Arc::new(details[id].clone()))));
+            if scene == "effort" {
+                let _ = app.update(Msg::Picker(Some(Picker::Model)));
+            }
             if scene == "diff" {
                 app.tab = Tab::Changes;
                 app.patch = Some(DIFF.into())
@@ -152,13 +310,77 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
                 app.review.confirm = Some("acceptAlways".into())
             }
         }
-        "scratch" | "project" | "model" => {
+        "reasoning" | "persistent" => {
             app.panel = Panel::Scratch;
-            app.picker = match scene {
-                "project" => Some(Picker::Project),
-                "model" => Some(Picker::Model),
-                _ => None,
-            };
+            let _ = app.update(Msg::Picker(Some(Picker::Model)));
+            let state = app.effort_state().unwrap();
+            let pick = state
+                .control
+                .choice(state.model, state.control.levels.last().unwrap());
+            let _ = app.update(Msg::Effort(pick));
+            if scene == "persistent" {
+                let _ = app.update(Msg::Picker(None));
+            }
+        }
+        "remote-project" | "remote-model" | "remote-started" | "remote-offline" => {
+            app.panel = Panel::Threads;
+            app.directory = Some(Directory::Environments);
+            app.remote = Some("lab".into());
+            match scene {
+                "remote-started" => {
+                    app.machines.started.insert(
+                        "lab".into(),
+                        Arc::new(t3::RemoteStarted {
+                            host: "local".into(),
+                            environment: "lab".into(),
+                            thread: "sample".into(),
+                            title: "Review the changes to Atlas".into(),
+                            project: Some("Atlas".into()),
+                            preference: None,
+                        }),
+                    );
+                }
+                "remote-offline" => {
+                    app.machines.errors.insert(
+                        "lab".into(),
+                        "Cannot reach this machine. Check its T3 link and try again.".into(),
+                    );
+                }
+                _ => {
+                    let _ = app.update(Msg::NewOn("lab".into(), Some("Atlas".into())));
+                    if scene == "remote-model" {
+                        let _ = app.update(Msg::Picker(Some(Picker::Model)));
+                    }
+                }
+            }
+        }
+        "choose-environment" => {
+            app.panel = Panel::Scratch;
+            app.picker = Some(Picker::Environment);
+        }
+        "scratch" | "project" | "selected" | "model" | "favorites" | "permissions"
+        | "unrestricted" => {
+            app.panel = Panel::Scratch;
+            if scene == "project" {
+                app.picker = Some(Picker::Project);
+            } else if scene != "scratch" {
+                let _ = app.update(Msg::Project(Some("Atlas".into())));
+                let _ = app.update(Msg::Picker(Some(Picker::Model)));
+                let _ = app.update(Msg::Model(Some(("personal".into(), "sonnet-5-6".into()))));
+                if scene == "favorites" {
+                    let _ = app.update(Msg::Profile(crate::app::ModelScope::Favorites));
+                }
+                if scene == "permissions" {
+                    let _ = app.update(Msg::Mode(t3::PermissionMode::ApprovalRequired));
+                }
+                if scene == "unrestricted" {
+                    let _ = app.update(Msg::Mode(t3::PermissionMode::FullAccess));
+                    app.launch.worktree = true;
+                }
+                if matches!(scene, "selected" | "unrestricted") {
+                    let _ = app.update(Msg::Picker(None));
+                }
+            }
         }
         "mixer" | "output" => {
             app.panel = Panel::Mixer;
@@ -166,7 +388,12 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
                 app.picker = Some(Picker::Output)
             }
         }
-        "settings" => app.panel = Panel::Settings,
+        "settings" | "agents" => {
+            app.panel = Panel::Settings;
+            if scene == "agents" {
+                app.picker = Some(Picker::Agent);
+            }
+        }
         "alert" => app.alert = Some(("0".into(), "Approval  ·  Fix sync retries".into())),
         "offline" => {
             app.online = false;
@@ -212,6 +439,7 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
     });
     let (send, rx) = mpsc::channel();
     app.t3 = Some(send);
+    let catalog = app.catalog.clone();
     std::thread::spawn(move || {
         let emit = |e| {
             let _ = tx.unbounded_send(Msg::T3(e));
@@ -219,14 +447,36 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
         for cmd in rx {
             let id = match cmd {
                 Action::Open(id) => id,
+                Action::LoadRemote(host, id) => {
+                    emit(Event::RemoteProjects(host, id, Ok(live.clone())));
+                    continue;
+                }
+                Action::Start(req) if req.remote.is_some() => {
+                    let selected = req.model_selection(&live.catalog).unwrap_or_default();
+                    emit(Event::Complete(Outcome::RemoteStarted(Arc::new(
+                        t3::RemoteStarted {
+                            host: "local".into(),
+                            environment: req.environment,
+                            thread: "sample".into(),
+                            title: req.text.chars().take(50).collect(),
+                            project: req.project,
+                            preference: t3::ModelPreference::capture(&live.catalog, &selected),
+                        },
+                    ))));
+                    continue;
+                }
                 Action::Start(req) => {
                     let id = details.len().to_string();
+                    let selected = req.model_selection(&catalog).unwrap_or_default();
                     list.threads.insert(
                         id.clone(),
                         Arc::new(t3::Thread {
                             id: id.clone(),
                             title: req.text.chars().take(50).collect(),
-                            project: req.project.unwrap_or_default(),
+                            project: req.project.unwrap_or_else(|| "Scratch".into()),
+                            provider: t3::text(&selected["instanceId"]).into(),
+                            model: t3::text(&selected["model"]).into(),
+                            model_options: selected["options"].clone(),
                             status: "running".into(),
                             active_run: format!("run-{id}"),
                             created: now + 1,
@@ -245,10 +495,21 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
                             ..Default::default()
                         },
                     );
-                    emit(Event::Complete(Outcome::Started(id.clone())));
+                    emit(Event::Complete(Outcome::Started(
+                        id.clone(),
+                        t3::ModelPreference::capture(&catalog, &selected),
+                    )));
                     id
                 }
-                Action::Message(id, _, text) => {
+                Action::Message(id, _, text, effort) => {
+                    if let Some(pick) = effort
+                        && let Some(row) = list.threads.get_mut(&id)
+                    {
+                        let selection = json!({"instanceId":row.provider,"model":row.model,"options":row.model_options});
+                        if let Ok(next) = pick.apply(&catalog, &selection) {
+                            Arc::make_mut(row).model_options = next["options"].clone();
+                        }
+                    }
                     if let Some(d) = details.get_mut(&id) {
                         d.messages.push(t3::Chat {
                             who: "user".into(),
@@ -256,7 +517,7 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
                             ..Default::default()
                         })
                     }
-                    emit(Event::Complete(Outcome::Sent(id.clone())));
+                    emit(Event::Complete(Outcome::Sent(id.clone(), None)));
                     id
                 }
                 Action::Manage(id, op) => {
@@ -295,8 +556,9 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
                     emit(Event::Complete(Outcome::Patch(id, to, DIFF.into())));
                     continue;
                 }
-                Action::Reconnect => {
-                    emit(Event::Online(Arc::default()));
+                Action::RefreshModels => continue,
+                Action::Reconnect | Action::RefreshProjects => {
+                    emit(Event::Online(catalog.clone()));
                     emit(Event::List(Arc::new(list.clone()), vec![]));
                     continue;
                 }

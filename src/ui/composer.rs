@@ -1,28 +1,7 @@
 use super::*;
 use iced::keyboard::{self, key::Named};
 use iced::widget::column;
-const MODES: [(&str, &str, &str); 4] = [
-    (
-        "approval-required",
-        "Ask first",
-        "Request approval for protected actions.",
-    ),
-    (
-        "auto-accept-edits",
-        "Accept edits",
-        "Allow file edits automatically.",
-    ),
-    (
-        "auto",
-        "Auto",
-        "Use the provider’s automatic approval policy.",
-    ),
-    (
-        "full-access",
-        "Full access",
-        "Allow unrestricted actions where the provider supports it.",
-    ),
-];
+
 pub(super) fn option(title: &str, desc: &str, on: bool, msg: Msg) -> El<'static> {
     let mut descs = column![strong(title, 13, if on { LILAC } else { INK })]
         .width(Fill)
@@ -49,11 +28,39 @@ pub(super) fn option(title: &str, desc: &str, on: bool, msg: Msg) -> El<'static>
     .into()
 }
 
+fn destination(title: &str, mark: El<'static>, value: &str, picker: Picker) -> El<'static> {
+    let value = row![
+        mark,
+        container(line(short(value, 24), 13, INK).font(HEAVY))
+            .width(Fill)
+            .clip(true),
+        icon("chevron", 13, SOFT)
+    ]
+    .spacing(7)
+    .align_y(Center);
+    btn(
+        column![label(title, 11, SOFT), value].spacing(4),
+        Some(Msg::Picker(Some(picker))),
+        PLATE,
+    )
+    .width(Fill)
+    .padding([8, 11])
+    .into()
+}
+
 impl App {
     pub(super) fn compose(&self, new: bool) -> El<'_> {
         let busy = !new && self.row().is_some_and(|t| t.busy());
         let run = self.row().map_or("", |t| t.active_run.as_str());
-        let ready = !busy || !run.is_empty();
+        let remote = new && self.remote_draft();
+        let uncertain = remote
+            && !self.waiting
+            && self
+                .launch
+                .remote
+                .as_ref()
+                .is_some_and(t3::RemoteOrigin::submitted);
+        let ready = !uncertain && (!busy || !run.is_empty()) && (!remote || self.can_send_remote());
         let how = if busy {
             Delivery::Steer(run.into())
         } else {
@@ -112,6 +119,20 @@ impl App {
         let mut bar = Row::new().spacing(6).align_y(Center);
         if !self.progress.is_empty() {
             bar = bar.push(label(&self.progress, 12, LILAC))
+        } else if uncertain {
+            bar = bar
+                .push(label("Check T3 for this thread first", 12, AMBER))
+                .push(chip("Allow retry", Msg::AllowRetry, WARN, AMBER));
+        } else if remote {
+            bar = if ready {
+                bar.push(icon("shield", 14, SOFT)).push(label(
+                    "Ask first on this machine",
+                    12,
+                    SOFT,
+                ))
+            } else {
+                bar.push(label("Recheck the machine in Environments", 12, AMBER))
+            }
         } else if !self.online {
             bar = bar.push(label("Sending opens T3", 12, AMBER))
         } else if new {
@@ -133,10 +154,17 @@ impl App {
             {
                 bar = bar.push(label(format!("{} queued", d.queued), 11, SOFT))
             }
-        } else if let Some(t) = self.row() {
-            bar = bar.push(line(short(&t.model, 28), 11, MUTED))
         }
-        bar = bar.push(space());
+        if !new
+            && ready
+            && self.progress.is_empty()
+            && self.online
+            && let Some(t) = self.row()
+        {
+            bar = bar.push(self.thread_model_button(t));
+        } else {
+            bar = bar.push(space());
+        }
         if busy && ready {
             bar = bar.push(
                 btn(
@@ -162,151 +190,84 @@ impl App {
         );
         column![input, bar].spacing(9).into()
     }
-    fn chooser(&self, picker: Picker) -> El<'_> {
-        let title = match picker {
-            Picker::Project => "Choose a project",
-            Picker::Model => "Choose a model",
-            _ => "Permissions",
-        };
-        let mut top = column![header(title, Msg::Picker(None), None)].spacing(11);
-        let mut options = Column::new().spacing(3);
-        let q = self.filter.to_lowercase();
-        if matches!(picker, Picker::Model | Picker::Project) {
-            top = top.push(
-                field("Filter choices", &self.filter)
-                    .on_input(Msg::Filter)
-                    .id("filter"),
-            );
-        }
-        match picker {
-            Picker::Project => {
-                options = options.push(option(
-                    "Scratch",
-                    "Start without choosing a project",
-                    self.launch.project.is_none(),
-                    Msg::Project(None),
-                ));
-                for p in self.list.projects.iter().filter(|p| {
-                    !p.scratch
-                        && (p.title.to_lowercase().contains(&q)
-                            || p.root.to_lowercase().contains(&q))
-                }) {
-                    options = options.push(option(
-                        &p.title,
-                        &p.root,
-                        self.launch.project.as_ref() == Some(&p.id),
-                        Msg::Project(Some(p.id.clone())),
-                    ))
-                }
-            }
-            Picker::Model => {
-                options = options.push(option(
-                    "T3 default",
-                    t3::text(&self.catalog.default["model"]),
-                    self.launch.selection.is_none(),
-                    Msg::Model(None),
-                ));
-                for (i, m) in self.catalog.models.iter().enumerate().filter(|(_, m)| {
-                    m.name.to_lowercase().contains(&q)
-                        || m.display.to_lowercase().contains(&q)
-                        || m.slug.to_lowercase().contains(&q)
-                }) {
-                    let selected = self
-                        .launch
-                        .selection
-                        .as_ref()
-                        .is_some_and(|v| v["model"] == m.slug && v["instanceId"] == m.provider);
-                    options =
-                        options.push(option(&m.name, &m.display, selected, Msg::Model(Some(i))))
-                }
-            }
-            _ => {
-                for (mode, name, desc) in MODES {
-                    options = options.push(option(
-                        name,
-                        desc,
-                        self.launch.mode.as_deref().unwrap_or("approval-required") == mode,
-                        Msg::Mode(mode),
-                    ))
-                }
-            }
-        }
-        if !self.online && picker != Picker::Mode {
+    fn project_picker(&self) -> El<'_> {
+        let mut top = column![
+            header(
+                "Choose a project",
+                Msg::Picker(None),
+                Some(self.environment_button())
+            ),
+            field("Search by name or folder", &self.filter)
+                .on_input(Msg::Filter)
+                .id("filter"),
+        ]
+        .spacing(11);
+        if !self.online {
             top = top.push(label(
                 "T3 is offline. Choices refresh when you reconnect.",
                 12,
                 AMBER,
             ))
         }
-        container(top.push(scroll(options, "chooser")))
+        container(top.push(scroll(self.project_choices(true), "chooser")))
             .padding(16)
             .height(Fill)
             .width(Fill)
             .into()
     }
 
+    fn environment_button(&self) -> El<'static> {
+        btn(
+            row![
+                self.environment_icon(15, SOFT),
+                line(short(self.catalog.environment.name(), 20), 12, SOFT),
+                icon("chevron", 12, MUTED)
+            ]
+            .spacing(6)
+            .align_y(Center),
+            Some(Msg::Picker(Some(Picker::Environment))),
+            TRANSPARENT,
+        )
+        .padding([6, 8])
+        .into()
+    }
     pub(super) fn scratch(&self) -> El<'_> {
-        if let Some(picker) = self.picker {
-            return self.chooser(picker);
+        match self.picker {
+            Some(Picker::Environment) => return self.environments(true),
+            Some(Picker::Project) => return self.project_picker(),
+            Some(Picker::Model) => return self.model_picker(),
+            _ => {}
         }
-        let project = self
-            .launch
-            .project
-            .as_deref()
-            .map_or("Scratch", |id| self.list.project_label(id));
-        let model = self
-            .launch
-            .selection
-            .as_ref()
-            .unwrap_or(&self.catalog.default);
-        let model = model["model"].as_str().unwrap_or("T3 default");
-        let mode = self.launch.mode.as_deref().unwrap_or("approval-required");
-        let mode_name = MODES
-            .iter()
-            .find(|m| m.0 == mode)
-            .map_or("Ask first", |m| m.1);
+        let project = self.launch.project.as_deref().map_or("Scratch", |id| {
+            if self.remote_draft() {
+                self.draft_project(id)
+                    .map_or("Project unavailable", |p| p.title.as_str())
+            } else {
+                self.list.project_label(id)
+            }
+        });
         let head = header(
             "New thread",
             Msg::Panel(Panel::Threads),
             Some(glyph("settings", MUTED, Some(Msg::Panel(Panel::Settings)))),
         );
-        let controls = row![
-            action(
-                "folder",
-                short(project, 15),
-                Msg::Picker(Some(Picker::Project)),
-                TINT,
-                LILAC
+        let project_mark = match self.launch.project.as_deref() {
+            None => icon("scratch", 16, LILAC),
+            Some(id) => self.project_icon(self.draft_project(id), 16),
+        };
+        let destinations = row![
+            destination(
+                "Environment",
+                self.draft_machine_icon(16, LILAC),
+                self.model_catalog().environment.name(),
+                Picker::Environment
             ),
-            action(
-                "bolt",
-                short(model, 17),
-                Msg::Picker(Some(Picker::Model)),
-                PLATE,
-                SOFT
-            ),
-            space(),
-            action(
-                "shield",
-                mode_name,
-                Msg::Picker(Some(Picker::Mode)),
-                if mode == "full-access" { WARN } else { PLATE },
-                if mode == "full-access" { AMBER } else { SOFT }
-            )
+            destination("Project", project_mark, project, Picker::Project)
         ]
-        .align_y(Center)
-        .spacing(6);
-        let mut options = row![action(
-            if self.launch.plan { "check" } else { "file" },
-            "Plan",
-            Msg::Plan,
-            if self.launch.plan { TINT } else { TRANSPARENT },
-            if self.launch.plan { LILAC } else { SOFT }
-        )]
-        .spacing(8)
-        .align_y(Center);
+        .spacing(8);
+        let mut controls = row![self.model_button()].spacing(8).align_y(Center);
         if self.launch.project.is_some() {
-            options = options.push(action(
+            controls = controls.push(action(
                 if self.launch.worktree {
                     "check"
                 } else {
@@ -322,18 +283,29 @@ impl App {
                 if self.launch.worktree { LILAC } else { SOFT },
             ))
         }
-        if self.launch.worktree {
-            options = options.push(label("Base", 12, MUTED)).push(
-                field("HEAD", &self.launch.base_ref)
-                    .width(130)
-                    .on_input(Msg::BaseRef),
-            )
-        } else if mode == "full-access" {
-            options = options.push(label("Unrestricted actions", 12, AMBER))
-        }
-        let body = column![head, controls, options, self.compose(true)]
+        let mut body = column![head, destinations, controls]
             .spacing(10)
             .height(Fill);
+        let unrestricted = self.launch.mode == t3::PermissionMode::FullAccess;
+        if self.launch.worktree || unrestricted {
+            let mut extra = Row::new().spacing(8).align_y(Center);
+            if self.launch.worktree {
+                extra = extra.push(label("Base", 12, MUTED)).push(
+                    field("HEAD", &self.launch.base_ref)
+                        .width(130)
+                        .on_input(Msg::BaseRef),
+                );
+            }
+            if unrestricted {
+                extra = extra.push(icon("shield", 14, AMBER)).push(label(
+                    "Unrestricted actions",
+                    12,
+                    AMBER,
+                ));
+            }
+            body = body.push(extra);
+        }
+        let body = body.push(self.compose(true));
         container(body)
             .padding([14, 17])
             .width(Fill)

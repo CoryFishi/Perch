@@ -37,8 +37,8 @@ fn diagnose() {
     let (_commands, snapshots) = perch::platform::sound::spawn();
     println!("Perch {}", env!("CARGO_PKG_VERSION"));
     match perch::t3::inventory() {
-        Ok((projects, threads, models, requests)) => println!(
-            "T3 connected. {projects} projects, {threads} listed threads, {models} model choices, {requests} pending requests."
+        Ok((projects, threads, models, requests, environments)) => println!(
+            "T3 connected. {environments} environments. On this PC, {projects} projects, {threads} listed threads, {models} model choices, {requests} pending requests."
         ),
         Err(_) => println!("T3 is offline or read-only access is unavailable."),
     }

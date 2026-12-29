@@ -70,14 +70,15 @@ impl Running {
         let base = std::env::temp_dir().join(format!("perch-native-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&base).unwrap();
         let process = if let Some(s) = server {
-            // Only Nightly and the current layout are read under LOCALAPPDATA.
-            // Every writable T3 path belongs to the disposable server.
+            // LOCALAPPDATA is used to locate Nightly. Keep both Perch's writable
+            // preferences and every T3 path in the disposable home.
             assert!(s.base.join("perch-test-only").is_file());
             assert_eq!(transport::local_port(&s.base).unwrap(), s.port);
             desktop.launch(
                 demo,
                 &[
                     ("T3CODE_HOME", &s.base),
+                    ("PERCH_CONFIG_DIR", &s.base.join("Local/Perch")),
                     ("USERPROFILE", &s.base),
                     ("HOME", &s.base),
                 ],
@@ -87,6 +88,7 @@ impl Running {
                 demo,
                 &[
                     ("LOCALAPPDATA", &base),
+                    ("PERCH_CONFIG_DIR", &base.join("Perch")),
                     ("T3CODE_HOME", &base.join("offline")),
                 ],
             )
@@ -131,6 +133,7 @@ impl Running {
             assert_ne!(PostMessageW(self.hwnd, event, w, l), 0)
         }
     }
+    #[track_caller]
     fn size(&self, w: i32, h: i32) {
         let start = Instant::now();
         loop {
@@ -154,14 +157,19 @@ impl Running {
     }
     fn click(&self, x: i32, y: i32) {
         let xy = (self.px(x) | (self.px(y) << 16)) as isize;
+        // On an inactive desktop software-rendered panels can miss the next
+        // press if it arrives before the hover or navigation frame is drawn.
         self.post(WM_MOUSEMOVE, 0, xy);
-        sleep(Duration::from_millis(80));
+        sleep(Duration::from_millis(140));
         self.post(WM_LBUTTONDOWN, 1, xy);
-        sleep(Duration::from_millis(38));
+        sleep(Duration::from_millis(90));
         self.post(WM_LBUTTONUP, 0, xy);
-        sleep(Duration::from_millis(160))
+        sleep(Duration::from_millis(450))
     }
     fn enter_text_and_send(&self) {
+        self.keys(b"TEST\r");
+    }
+    fn keys(&self, keys: &[u8]) {
         // Leave time for first paint, and for Windows to translate each
         // WM_KEYDOWN to WM_CHAR before we queue a second keyboard message.
         sleep(Duration::from_millis(450));
@@ -170,13 +178,11 @@ impl Running {
         let tid = unsafe { GetWindowThreadProcessId(self.hwnd, &mut pid) };
         assert_eq!(pid, self.process.id);
         let _input = desktop::Input::connect(tid);
-        for (vk, scan) in [
-            (0x54, 0x14),
-            (0x45, 0x12),
-            (0x53, 0x1f),
-            (0x54, 0x14),
-            (0x0d, 0x1c),
-        ] {
+        for &key in keys {
+            // SAFETY: fixed test virtual keys, no pointers or application state.
+            let scan = unsafe { MapVirtualKeyW(key.into(), MAPVK_VK_TO_VSC) } as isize;
+            assert_ne!(scan, 0);
+            let vk = usize::from(key);
             self.post(WM_KEYDOWN, vk, (scan << 16) | 1);
             sleep(Duration::from_millis(140));
             self.post(WM_KEYUP, vk, (scan << 16) | 0xc0000001);
@@ -263,6 +269,69 @@ fn shortcut_available() -> bool {
 }
 
 #[test]
+#[ignore = "exercises project and environment controls on an inactive desktop"]
+fn native_project_navigation() {
+    let _lock = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    let desktop = Desktop::create();
+    let mut sample = Running::start(&desktop, None, true);
+    sample.click(29, 21);
+    sample.size(502, 606);
+    // Select a project through the environment, launch its composer, then
+    // browse both pickers and return to the ordinary Scratch shortcut.
+    sample.click(92, 150);
+    sample.click(95, 195); // The first desktop environment, no local launch.
+    sample.escape();
+    sample.size(502, 606);
+    sample.click(111, 127);
+    sample.click(96, 238);
+    sample.click(392, 73);
+    sample.size(502, 428);
+    sample.click(110, 122);
+    sample.size(502, 510);
+    sample.click(105, 266); // The second cached machine from the composer.
+    sample.escape();
+    sample.size(502, 510);
+    sample.click(110, 127);
+    sample.click(87, 166);
+    sample.size(502, 428);
+    sample.click(35, 75);
+    sample.size(502, 606);
+    sample.click(335, 150);
+    sample.click(119, 191);
+    sample.click(335, 150);
+    sample.click(470, 239);
+    sample.size(502, 428);
+    sample.click(362, 122);
+    sample.size(502, 510);
+    sample.escape();
+    sample.size(502, 428);
+    // Choose a model, reasoning and permissions in one visit.
+    sample.click(148, 185);
+    sample.size(678, 510);
+    sample.click(97, 355);
+    sample.size(678, 510);
+    sample.click(334, 229);
+    sample.size(678, 510);
+    sample.click(557, 306); // Extra High
+    sample.size(678, 510);
+    sample.click(358, 476); // Ask first
+    sample.size(678, 510);
+    sample.click(538, 476); // Auto
+    sample.size(678, 510);
+    sample.click(637, 78); // Done
+    sample.size(502, 428);
+    sample.click(148, 185);
+    sample.size(678, 510);
+    sample.escape();
+    sample.size(502, 428);
+    sample.click(35, 75);
+    sample.size(502, 606);
+    sample.escape();
+    sample.size(462, 46);
+    sample.exit();
+}
+
+#[test]
 #[ignore = "opens two short-lived Windows bars with isolated state"]
 fn native_bar_controls() {
     let _lock = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
@@ -278,15 +347,21 @@ fn native_bar_controls() {
     sample.click(29, 21);
     sample.size(502, 606);
     sample.click(392, 73);
-    sample.size(502, 358);
+    sample.size(502, 428);
     sample.enter_text_and_send();
-    // A successful demo submit opens the new thread with a conversation.
+    // One Escape from model settings returns to the running thread.
+    sample.size(502, 606);
+    sample.click(180, 576);
+    sample.escape();
     sample.size(502, 606);
     sample.escape();
+    sample.size(502, 606);
     sample.escape();
     sample.size(462, 46);
-    sample.click(365, 22);
+    sample.click(403, 22);
     sample.size(486, 514);
+    sample.click(225, 227); // Only the demo mixer receives these mic toggles.
+    sample.click(225, 227);
     sample.escape();
     sample.size(462, 46);
     sample.click(28, 22);
@@ -311,7 +386,7 @@ fn native_bar_controls() {
     // Use a targeted hotkey message and tray callback, never a system-wide keypress.
     let prior = unsafe { GetForegroundWindow() };
     offline.post(WM_HOTKEY, 19170, 0x00200003);
-    offline.size(502, 358);
+    offline.size(502, 428);
     assert!(
         !offline.base.join("offline").exists(),
         "Composing should leave T3 alone"
@@ -345,17 +420,8 @@ fn native_scratch_to_offline_provider() -> anyhow::Result<()> {
     assert!(transport::can_connect(&server.base));
     assert_eq!(transport::local_port(&server.base)?, server.port);
     assert!(server.base.join("perch-test-only").exists());
-    let floating = std::env::var_os("LOCALAPPDATA")
-        .map(|d| PathBuf::from(d).join("Perch/settings.json"))
-        .and_then(|p| std::fs::read(p).ok())
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .is_some_and(|v| v["floating"] == true);
     ui.post(WM_HOTKEY, 19170, 0x00200003);
-    if floating {
-        ui.size(800, 626)
-    } else {
-        ui.size(502, 358)
-    }
+    ui.size(502, 428);
     ui.enter_text_and_send();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -368,19 +434,237 @@ fn native_scratch_to_offline_provider() -> anyhow::Result<()> {
         );
         sleep(Duration::from_millis(120))
     }
-    if !floating {
-        ui.size(502, 606);
-    }
+    ui.size(502, 606);
     ui.escape();
     ui.escape();
     ui.size(462, 46);
+
+    // Only the marked Nightly fixture supports posted pointer events on the
+    // inactive desktop. Confirm each icon choice preserves the saved model.
+    let path = server.base.join("Local/Perch/settings.json");
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    assert_eq!(saved["agent_icon"], "pip");
+    ui.click(30, 21);
+    ui.size(502, 606);
+    ui.click(470, 74);
+    ui.size(476, 474);
+    for (y, expected) in [(236, "byte"), (301, "scout"), (366, "owl"), (171, "pip")] {
+        ui.click(130, 223);
+        ui.click(170, y);
+        let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        assert_eq!(settings["agent_icon"], expected);
+        assert_eq!(settings["last_model"], saved["last_model"]);
+    }
     ui.exit();
     let events = server.events();
     assert_eq!(events.lines().filter(|s| *s == "turn/start").count(), 1);
     assert!(events.contains("fixture received exact keyboard text"));
-    println!("Real composer delivered one exact prompt to the offline provider.");
+    assert!(
+        events.contains("fixture permissions auto"),
+        "Scratch should start in Auto"
+    );
+    println!("Real composer delivered one exact prompt in Auto mode to the offline provider.");
     Ok(())
 }
+
+#[test]
+#[ignore = "clicks Start with a selected project and secondary offline account"]
+fn native_project_and_profile_to_offline_provider() -> anyhow::Result<()> {
+    let _lock = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    let server = nightly::Isolated::start_with_profiles(nightly::Isolated::fresh_home(), true)?;
+    server.add_project()?;
+    // Use the earlier settings format in the isolated profile to exercise migration.
+    let prefs = server.base.join("Local/Perch/settings.json");
+    std::fs::create_dir_all(prefs.parent().unwrap())?;
+    std::fs::write(&prefs, br#"{"floating":true,"chime":false,"shortcut":0}"#)?;
+    let desktop = Desktop::create();
+    let mut ui = Running::start(&desktop, Some(&server), false);
+    assert_eq!(transport::local_port(&server.base)?, server.port);
+    let (x, y) = (302, 8);
+    // Let Nightly publish its initial catalog. No app or input is activated on the user's desktop.
+    sleep(Duration::from_secs(2));
+    ui.post(WM_HOTKEY, 19170, 0x00200003);
+    ui.size(800, 626);
+    ui.click(x + 120, y + 124); // Environment
+    ui.size(800, 626);
+    ui.click(x + 119, y + 130); // This PC
+    ui.click(x + 110, y + 215); // Sample project, below Scratch
+    ui.size(800, 626);
+    ui.click(x + 156, y + 184); // Model
+    let picker = (976, 626);
+    ui.size(picker.0, picker.1);
+    ui.keys(b"SEC PERCH");
+    ui.click(x + 350, y + 196); // Shared model on the secondary profile
+    ui.size(picker.0, picker.1);
+    ui.click(x + 565, y + 307); // Extra High
+    ui.size(picker.0, picker.1);
+    ui.click(x + 356, picker.1 - 34); // Ask first
+    ui.size(picker.0, picker.1);
+    ui.click(x + 635, y + 77); // Done
+    ui.size(800, 626);
+    ui.keys(b"TEST");
+    ui.click(x + 444, 597); // Start
+    let deadline = Instant::now() + Duration::from_secs(18);
+    while !server.secondary_events().contains("turn/start") {
+        anyhow::ensure!(
+            !server.events().contains("turn/start"),
+            "The default account received the prompt"
+        );
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "The selected account did not receive a prompt"
+        );
+        sleep(Duration::from_millis(120));
+    }
+    ui.size(800, 626);
+    ui.exit();
+    let events = server.secondary_events();
+    assert_eq!(events.lines().filter(|s| *s == "turn/start").count(), 1);
+    assert!(events.contains("fixture received exact keyboard text"));
+    assert!(events.contains("fixture received expected project folder"));
+    assert!(
+        events.contains("fixture effort xhigh"),
+        "The provider did not receive Extra High."
+    );
+    assert!(
+        events.contains("fixture permissions ask first"),
+        "Explicit permission choice was lost"
+    );
+    assert!(!server.events().contains("turn/start"));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&prefs)?)?;
+    assert_eq!(saved["last_model"]["provider"], "perch-secondary");
+    assert_eq!(saved["last_model"]["model"], "perch-fixture");
+    assert_eq!(saved["last_model"]["reasoning"]["value"], "xhigh");
+    assert_eq!(saved["agent_icon"], "pip");
+    assert_eq!(saved["floating"], true);
+    assert_eq!(saved["chime"], false);
+    assert!(!saved.to_string().contains("TEST"));
+    assert!(!saved.to_string().contains("approval-required"));
+
+    // Relaunch the executable and start a fresh Scratch without opening the picker.
+    let mut restored = Running::start(&desktop, Some(&server), false);
+    restored.post(WM_HOTKEY, 19170, 0x00200003);
+    restored.size(800, 626);
+    restored.enter_text_and_send();
+    let deadline = Instant::now() + Duration::from_secs(18);
+    while server
+        .secondary_events()
+        .matches("fixture effort xhigh")
+        .count()
+        < 2
+    {
+        anyhow::ensure!(
+            !server.events().contains("turn/start"),
+            "Wrong profile after restart"
+        );
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "The restored account did not receive Extra High"
+        );
+        sleep(Duration::from_millis(100));
+    }
+    restored.exit();
+    let events = server.secondary_events();
+    assert_eq!(events.matches("fixture permissions auto").count(), 1);
+    assert_eq!(events.matches("fixture permissions ask first").count(), 1);
+    assert_eq!(
+        events
+            .matches("fixture received exact keyboard text")
+            .count(),
+        2
+    );
+    assert!(!server.events().contains("turn/start"));
+    println!(
+        "Restored the exact profile, model and Extra High after restarting. The new Scratch returned to Auto."
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "real Perch with two linked, isolated Nightly profiles and offline providers"]
+fn native_remote_scratch_and_project() -> anyhow::Result<()> {
+    let _lock = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    let local = nightly::Isolated::start()?;
+    let peer = nightly::Isolated::start_with_profiles(nightly::Isolated::fresh_home(), true)?;
+    peer.add_project()?;
+    local.link_to(&peer, "auto")?;
+    let desktop = Desktop::create();
+    let mut ui = Running::start(&desktop, Some(&local), false);
+    sleep(Duration::from_secs(2));
+    ui.post(WM_HOTKEY, 19170, 0x00200003);
+    ui.size(502, 428);
+    ui.click(115, 124); // Environment
+    ui.size(502, 510);
+    ui.click(120, 202); // Linked test machine
+    sleep(Duration::from_secs(2));
+    ui.click(401, 73); // + Scratch
+    ui.size(502, 428);
+    ui.enter_text_and_send();
+    let wait_for_turn = |secondary: bool| -> anyhow::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(18);
+        loop {
+            let events = if secondary {
+                peer.secondary_events()
+            } else {
+                peer.events()
+            };
+            anyhow::ensure!(
+                !local.events().contains("turn/start"),
+                "Prompt landed on the local server"
+            );
+            if events.contains("fixture received exact remote keyboard text") {
+                anyhow::ensure!(events.contains("fixture permissions ask first"));
+                anyhow::ensure!(
+                    events.contains("fixture received expected project folder") == secondary
+                );
+                if secondary {
+                    anyhow::ensure!(events.contains("fixture effort xhigh"));
+                }
+                return Ok(());
+            }
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "No remote prompt, secondary = {secondary}"
+            );
+            sleep(Duration::from_millis(100));
+        }
+    };
+    wait_for_turn(false)?;
+    ui.size(502, 606); // Machine page with confirmation, no local chat or focus change.
+    ui.click(435, 212); // New on the sample project below the receipt
+    ui.size(502, 428);
+    ui.click(155, 183);
+    ui.size(678, 510);
+    ui.keys(b"SEC PERCH");
+    ui.click(350, 196);
+    ui.click(565, 307); // Extra High
+    ui.click(632, 76);
+    ui.size(502, 428);
+    ui.keys(b"TEST");
+    ui.click(444, 398);
+    wait_for_turn(true)?;
+    ui.size(502, 606);
+    ui.exit();
+    assert_eq!(peer.events().matches("turn/start").count(), 1);
+    assert_eq!(peer.secondary_events().matches("turn/start").count(), 1);
+    assert!(!local.events().contains("turn/start"));
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        local.base.join("Local/Perch/settings.json"),
+    )?)?;
+    let id = std::fs::read_to_string(peer.base.join("userdata/environment-id"))?;
+    assert_eq!(
+        saved["remote_models"][id.trim()]["provider"],
+        "perch-secondary"
+    );
+    assert_eq!(
+        saved["remote_models"][id.trim()]["reasoning"]["value"],
+        "xhigh"
+    );
+    assert!(saved["last_model"].is_null());
+    assert!(!saved.to_string().to_lowercase().contains("test"));
+    Ok(())
+}
+
 #[test]
 #[ignore = "renders simulated examples on a separate desktop"]
 fn native_rendered_panels() {
@@ -391,8 +675,36 @@ fn native_rendered_panels() {
     let px = |v: u32| (v as f32 * scale).round() as u32;
     for (scene, width, height) in [
         ("bar", 462, 46),
-        ("scratch", 502, 358),
+        ("working", 462, 46),
+        ("idle", 462, 46),
+        ("agents", 476, 474),
+        ("scratch", 502, 428),
         ("list", 502, 606),
+        ("activity", 502, 606),
+        ("projects", 502, 606),
+        ("environments", 502, 606),
+        ("choose-environment", 502, 510),
+        ("desktop-projects", 502, 606),
+        ("float-desktop-projects", 800, 626),
+        ("remote-project", 502, 428),
+        ("remote-model", 678, 510),
+        ("remote-started", 502, 606),
+        ("remote-offline", 502, 606),
+        ("filtered", 502, 606),
+        ("project", 502, 510),
+        ("model", 678, 510),
+        ("reasoning", 678, 510),
+        ("effort", 502, 606),
+        ("permissions", 678, 510),
+        ("unrestricted", 502, 428),
+        ("persistent", 502, 428),
+        ("followup", 502, 606),
+        ("chat", 502, 606),
+        ("selected", 502, 428),
+        ("favorites", 678, 510),
+        ("float-model", 976, 626),
+        ("float-projects", 800, 626),
+        ("float-filtered", 800, 626),
         ("float-edit", 800, 626),
         ("float-question", 800, 626),
         ("mixer", 486, 514),

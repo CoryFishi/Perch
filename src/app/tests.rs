@@ -64,7 +64,7 @@ fn thread_drafts_survive_layout_switches_disconnects_and_navigation() {
     assert!(a.settings.floating)
 }
 #[test]
-fn draft_ack_only_clears_what_was_sent_and_resets_the_project() {
+fn draft_ack_keeps_a_newer_edit_with_its_project() {
     let mut a = test_app();
     let (tx, rx) = std::sync::mpsc::channel();
     a.t3 = Some(tx);
@@ -82,11 +82,11 @@ fn draft_ack_only_clears_what_was_sent_and_resets_the_project() {
     write(&mut a, "more");
     act(
         &mut a,
-        Msg::T3(t3::Event::Complete(t3::Outcome::Started("z".into()))),
+        Msg::T3(t3::Event::Complete(t3::Outcome::Started("z".into(), None))),
     );
     act(&mut a, Msg::Native(Native::Scratch));
     assert_eq!(a.editor.text(), "more");
-    assert!(a.launch.project.is_none())
+    assert_eq!(a.launch.project.as_deref(), Some("p"))
 }
 #[test]
 fn submitted_scratch_opens_the_thread_only_while_the_composer_is_open() {
@@ -103,7 +103,10 @@ fn submitted_scratch_opens_the_thread_only_while_the_composer_is_open() {
         }
         act(
             &mut a,
-            Msg::T3(t3::Event::Complete(t3::Outcome::Started("new".into()))),
+            Msg::T3(t3::Event::Complete(t3::Outcome::Started(
+                "new".into(),
+                None,
+            ))),
         );
         if blurred {
             assert_eq!(a.panel, Panel::Compact);
@@ -170,7 +173,12 @@ fn failed_patch_waits_for_retry_and_cannot_cancel_an_inflight_write() {
     act(&mut app, Msg::T3(t3::Event::Content(detail.clone())));
     act(&mut app, Msg::Tab(Tab::Changes));
     app.waiting = true;
-    app.sending = Some(("a".into(), "work".into()));
+    app.sending = Some(drafts::PendingSend {
+        remote: false,
+        key: DraftKey::Thread("a".into()),
+        body: "work".into(),
+        reply_effort: None,
+    });
     act(
         &mut app,
         Msg::T3(t3::Event::PatchError("a".into(), 1, "Unavailable".into())),
@@ -222,7 +230,9 @@ fn empty_composer_reopens_in_scratch_while_unfinished_prompts_keep_their_project
     let mut a = test_app();
     act(&mut a, Msg::Native(Native::Scratch));
     act(&mut a, Msg::Project(Some("p".into())));
-    act(&mut a, Msg::Mode("full-access"));
+    act(&mut a, Msg::Picker(Some(Picker::Model)));
+    act(&mut a, Msg::Mode(t3::PermissionMode::FullAccess));
+    assert_eq!(a.launch.mode, t3::PermissionMode::FullAccess);
     act(&mut a, Msg::Close);
     act(&mut a, Msg::Native(Native::Scratch));
     assert_eq!(a.launch, t3::Launch::default());
@@ -272,4 +282,1191 @@ fn rescaling_does_not_reveal_the_hidden_bar() {
     assert!(a.hidden);
     act(&mut a, Msg::Native(Native::Toggle));
     assert!(!a.hidden);
+}
+
+fn project_app() -> App {
+    use serde_json::json;
+    let mut app = test_app();
+    app.panel = Panel::Threads;
+    app.catalog = Arc::new(t3::Catalog::parse(
+        &json!({"environment":{"environmentId":"here","label":"Studio"}}),
+    ));
+    app.list = Arc::new(t3::Sidebar::from_value(
+        &json!({
+        "projects":[
+            {"id":"p","title":"Atlas","workspaceRoot":"C:/one","defaultThreadEnvMode":"worktree","defaultModelSelection":{"instanceId":"test","model":"fixture"}},
+            {"id":"q","title":"Atlas","workspaceRoot":"C:/two"},
+            {"id":"s","title":"No project"}
+        ],
+        "threads":[
+            {"id":"a","projectId":"p","title":"Clean up"},
+            {"id":"b","projectId":"q","title":"Review","pendingRuntimeRequest":{"id":"r","kind":"command"}},
+            {"id":"c","projectId":"s","title":"Draft an email"}
+        ]}),
+        false,
+        false,
+        0,
+    ));
+    app
+}
+
+#[test]
+fn environment_browser_refreshes_both_entry_points_without_sending_a_prompt() {
+    for composing in [false, true] {
+        let mut app = project_app();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.t3 = Some(tx);
+        if composing {
+            act(&mut app, Msg::NewIn("p".into()));
+            write(&mut app, "unsent draft");
+            act(&mut app, Msg::Picker(Some(Picker::Environment)));
+        } else {
+            act(&mut app, Msg::Browse(Some(Directory::Environments)));
+        }
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [t3::Action::RefreshEnvironments]
+        );
+        if composing {
+            act(&mut app, Msg::Send(t3::Delivery::Send));
+            assert!(rx.try_recv().is_err());
+            assert!(!app.waiting);
+            assert_eq!(app.editor.text(), "unsent draft");
+        }
+    }
+}
+
+#[test]
+fn project_filter_is_by_id_and_search_matches_environment_and_scratch() {
+    let mut a = project_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.t3 = Some(tx);
+    act(&mut a, Msg::Browse(Some(Directory::Environments)));
+    assert_eq!(rx.try_recv().unwrap(), t3::Action::RefreshEnvironments);
+    act(&mut a, Msg::Browse(Some(Directory::Projects)));
+    act(&mut a, Msg::FindProject("one".into()));
+    act(&mut a, Msg::Scope(Some("p".into())));
+    assert_eq!(a.directory, None);
+    assert!(a.project_query.is_empty());
+    assert!(a.matches_thread(&a.list.threads["a"], "studio"));
+    assert!(!a.matches_thread(&a.list.threads["b"], "atlas"));
+    assert_eq!(a.activity().2, 1);
+    act(&mut a, Msg::Attention);
+    assert!(a.project_filter.is_none());
+    assert!(a.matches_thread(&a.list.threads["b"], ""));
+    act(&mut a, Msg::Attention);
+    assert!(a.matches_thread(&a.list.threads["c"], "scratch"));
+    assert!(a.matches_thread(&a.list.threads["c"], "no project"));
+    assert!(!a.matches_thread(&a.list.threads["a"], "scratch"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn browse_never_launches_t3_or_retargets_a_draft_and_preserves_the_hotkey_default() {
+    let mut a = project_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.t3 = Some(tx);
+    act(&mut a, Msg::Scope(Some("p".into())));
+    act(&mut a, Msg::Native(Native::Scratch));
+    assert_eq!(a.launch.project, None);
+    act(&mut a, Msg::Panel(Panel::Threads));
+    act(&mut a, Msg::NewIn("p".into()));
+    assert_eq!(a.panel, Panel::Scratch);
+    assert_eq!(a.launch.project.as_deref(), Some("p"));
+    assert!(a.launch.worktree);
+    assert_eq!(a.launch.selection.as_ref().unwrap()["model"], "fixture");
+    write(&mut a, "one");
+    act(&mut a, Msg::Panel(Panel::Threads));
+    act(&mut a, Msg::NewIn("q".into()));
+    assert_eq!(a.editor.text(), "");
+    assert_eq!(a.launch.project.as_deref(), Some("q"));
+    write(&mut a, "two");
+    act(&mut a, Msg::NewIn("p".into()));
+    assert_eq!(a.editor.text(), "one");
+    assert!(a.launch.worktree);
+    act(&mut a, Msg::Project(Some("q".into())));
+    assert_eq!(a.editor.text(), "two");
+    assert!(!a.launch.worktree && a.launch.selection.is_none());
+    assert!(a.error.is_empty());
+    assert!(rx.try_recv().is_err());
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    let t3::Action::Start(launch) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(launch.project.as_deref(), Some("q"));
+    assert_eq!(launch.text, "two");
+    assert_eq!(launch.environment, "here");
+}
+
+#[test]
+fn escape_leaves_the_directory_and_removed_projects_clear_the_scope() {
+    let mut a = project_app();
+    act(&mut a, Msg::Scope(Some("p".into())));
+    act(&mut a, Msg::Browse(Some(Directory::Projects)));
+    act(&mut a, Msg::FindProject("atlas".into()));
+    act(&mut a, Msg::Back);
+    assert_eq!(a.panel, Panel::Threads);
+    assert!(a.directory.is_none() && a.project_query.is_empty());
+    act(&mut a, Msg::T3(t3::Event::List(Arc::default(), vec![])));
+    assert!(a.project_filter.is_none());
+    act(&mut a, Msg::NewIn("p".into()));
+    assert_eq!(a.panel, Panel::Threads);
+    assert!(a.launch.project.is_none());
+}
+
+#[test]
+fn refreshing_projects_in_the_split_view_does_not_reopen_the_current_thread() {
+    let mut a = project_app();
+    act(&mut a, Msg::Open("a".into()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.t3 = Some(tx);
+    act(&mut a, Msg::Browse(Some(Directory::Projects)));
+    act(&mut a, Msg::Refresh);
+    assert_eq!(rx.try_recv().unwrap(), t3::Action::RefreshProjects);
+    assert_eq!(a.directory, Some(Directory::Projects));
+    act(&mut a, Msg::T3(t3::Event::Offline("offline".into())));
+    act(&mut a, Msg::Refresh);
+    assert_eq!(rx.try_recv().unwrap(), t3::Action::Reconnect);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn missing_and_changed_project_icons_remove_previously_cached_images() {
+    let mut a = project_app();
+    let key = a.list.project("p").unwrap().favicon.clone().unwrap();
+    let pixels = Arc::new(image::RgbaImage::new(2, 2));
+    let loaded = || Msg::T3(t3::Event::Artwork(key.clone(), Some(pixels.clone())));
+    act(&mut a, loaded());
+    assert!(a.artwork.contains_key(&key));
+    act(&mut a, Msg::T3(t3::Event::Artwork(key.clone(), None)));
+    assert!(a.artwork.is_empty());
+    act(&mut a, loaded());
+    let mut list = (*a.list).clone();
+    list.apply(
+        &serde_json::json!({"kind":"project.updated","project":{"id":"p","title":"Atlas",
+        "workspaceRoot":"C:/one", "projectIcon":{"kind":"emoji","emoji":"🍃"}}}),
+    );
+    act(&mut a, Msg::T3(t3::Event::List(Arc::new(list), vec![])));
+    act(&mut a, loaded());
+    assert!(a.artwork.is_empty());
+}
+
+#[test]
+fn changing_the_t3_profile_does_not_move_a_project_draft() {
+    let mut a = project_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.t3 = Some(tx);
+    act(&mut a, Msg::NewIn("p".into()));
+    write(&mut a, "stay here");
+    let other = t3::Catalog::parse(
+        &serde_json::json!({"environment":{"environmentId":"another","label":"Other"}}),
+    );
+    act(&mut a, Msg::T3(t3::Event::Online(Arc::new(other))));
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    assert!(!a.error.is_empty());
+    assert_eq!(a.editor.text(), "stay here");
+    assert!(rx.try_recv().is_err());
+    act(&mut a, Msg::Project(None));
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    assert!(matches!(rx.try_recv(), Ok(t3::Action::Start(_))));
+}
+
+#[test]
+fn project_shortcuts_park_scratch_and_restore_each_drafts_options() {
+    let mut a = project_app();
+    act(&mut a, Msg::Native(Native::Scratch));
+    write(&mut a, "scratch");
+    act(&mut a, Msg::Picker(Some(Picker::Model)));
+    act(&mut a, Msg::Mode(t3::PermissionMode::ApprovalRequired));
+    act(&mut a, Msg::Picker(None));
+    act(&mut a, Msg::NewIn("p".into()));
+    assert!(a.editor.text().is_empty());
+    assert_eq!(a.launch.mode, t3::PermissionMode::Auto);
+    act(&mut a, Msg::BaseRef("origin/dev".into()));
+    write(&mut a, "local");
+    act(&mut a, Msg::NewIn("s".into()));
+    assert_eq!(a.editor.text(), "scratch");
+    assert!(a.launch.mode == t3::PermissionMode::ApprovalRequired && a.launch.project.is_none());
+    act(&mut a, Msg::NewIn("p".into()));
+    assert_eq!(a.editor.text(), "local");
+    assert_eq!(a.launch.base_ref, "origin/dev");
+    assert!(a.launch.worktree);
+}
+
+#[test]
+fn choosing_a_destination_in_the_composer_moves_an_uncontested_prompt() {
+    let mut a = project_app();
+    act(&mut a, Msg::Native(Native::Scratch));
+    write(&mut a, "ready");
+    act(&mut a, Msg::Picker(Some(Picker::Model)));
+    act(&mut a, Msg::Mode(t3::PermissionMode::ApprovalRequired));
+    act(&mut a, Msg::Picker(None));
+    act(&mut a, Msg::Project(Some("p".into())));
+    assert_eq!(a.editor.text(), "ready");
+    assert!(a.launch.mode == t3::PermissionMode::ApprovalRequired && a.launch.worktree);
+    act(&mut a, Msg::Project(Some("q".into())));
+    assert_eq!(a.editor.text(), "ready");
+    assert!(!a.launch.worktree && a.launch.selection.is_none());
+    act(&mut a, Msg::NewIn("s".into()));
+    assert!(a.editor.text().is_empty());
+}
+
+#[test]
+fn late_start_never_moves_another_project_or_clears_its_identical_text() {
+    let mut a = project_app();
+    act(&mut a, Msg::NewIn("p".into()));
+    write(&mut a, "test");
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    act(&mut a, Msg::NewIn("q".into()));
+    write(&mut a, "test");
+    act(
+        &mut a,
+        Msg::T3(t3::Event::Complete(t3::Outcome::Started("z".into(), None))),
+    );
+    assert_eq!(a.panel, Panel::Scratch);
+    assert_eq!(a.launch.project.as_deref(), Some("q"));
+    assert_eq!(a.editor.text(), "test");
+    act(&mut a, Msg::NewIn("p".into()));
+    assert!(a.editor.text().is_empty());
+}
+fn profiles() -> Arc<t3::Catalog> {
+    Arc::new(t3::Catalog::parse(&serde_json::json!({
+        "environment":{"environmentId":"here","label":"Studio"},
+        "providers":[
+            {"instanceId":"team","driver":"claudeAgent","displayName":"Claude (Team)","models":[{"slug":"opus","name":"Opus"}]},
+            {"instanceId":"claudeAgent","driver":"claudeAgent","displayName":"Claude (Studio)","models":[{"slug":"opus","name":"Opus"}]}
+        ]
+    })))
+}
+
+#[test]
+fn pick_by_profile_identity_then_choose_project_and_start_in_the_selected_account() {
+    let mut a = project_app();
+    a.catalog = profiles();
+    act(&mut a, Msg::Native(Native::Scratch));
+    act(&mut a, Msg::Picker(Some(Picker::Model)));
+    act(&mut a, Msg::Profile(ModelScope::Profile("team".into())));
+    assert!(a.launch.selection.is_none());
+    act(&mut a, Msg::Model(Some(("team".into(), "opus".into()))));
+    act(&mut a, Msg::Picker(None));
+    act(&mut a, Msg::Project(Some("p".into())));
+    write(&mut a, "start");
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.t3 = Some(tx);
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    let Ok(t3::Action::Start(req)) = rx.try_recv() else {
+        panic!()
+    };
+    assert_eq!(req.project.as_deref(), Some("p"));
+    assert_eq!(
+        req.selection.unwrap(),
+        serde_json::json!({"instanceId":"team","model":"opus"})
+    );
+}
+
+#[test]
+fn a_removed_profile_cannot_silently_switch_to_another_account() {
+    let mut a = project_app();
+    a.catalog = profiles();
+    act(&mut a, Msg::Native(Native::Scratch));
+    act(&mut a, Msg::Picker(Some(Picker::Model)));
+    act(&mut a, Msg::Model(Some(("deleted".into(), "opus".into()))));
+    assert_eq!(a.picker, Some(Picker::Model));
+    assert!(!a.error.is_empty());
+    act(&mut a, Msg::Model(Some(("team".into(), "opus".into()))));
+    assert_eq!(a.picker, Some(Picker::Model));
+    assert!(a.error.is_empty());
+    act(&mut a, Msg::Picker(None));
+    act(&mut a, Msg::Picker(Some(Picker::Model)));
+    assert_eq!(a.model_scope, ModelScope::Profile("team".into()));
+    act(&mut a, Msg::Model(None));
+    assert!(a.launch.selection.is_none());
+}
+#[test]
+fn model_search_and_favorites_respect_instance_visibility() {
+    let mut a = project_app();
+    a.catalog = profiles();
+    act(&mut a, Msg::Native(Native::Scratch));
+    act(&mut a, Msg::Picker(Some(Picker::Model)));
+    let catalog = Arc::make_mut(&mut a.catalog);
+    catalog.models[0].favorite = true;
+    act(&mut a, Msg::Profile(ModelScope::Favorites));
+    assert_eq!(a.visible_models()[0].0.id, "claudeAgent");
+    assert_eq!(a.visible_models().len(), 1);
+    act(&mut a, Msg::Filter("CT opus".into()));
+    assert_eq!(a.visible_models()[0].0.id, "team");
+    assert_eq!(a.visible_models().len(), 1);
+    act(&mut a, Msg::Filter("opus".into()));
+    assert_eq!(a.visible_models().len(), 2);
+    Arc::make_mut(&mut a.catalog).models[1].hidden = true;
+    assert_eq!(a.visible_models().len(), 1);
+    act(&mut a, Msg::Profile(ModelScope::Profile("team".into())));
+    assert!(a.filter.is_empty() && a.visible_models().is_empty());
+}
+
+fn effort_app() -> App {
+    use serde_json::json;
+    let mut a = project_app();
+    a.catalog = Arc::new(t3::Catalog::parse(&json!({
+        "environment":{"environmentId":"here"},
+        "providers":[
+            {"instanceId":"test","models":[{"slug":"fixture","isDefault":true,"capabilities":{"optionDescriptors":[
+                {"type":"select","id":"reasoningEffort","label":"Reasoning","options":[
+                    {"id":"medium","label":"Medium","isDefault":true},{"id":"high","label":"High"},{"id":"xhigh","label":"Extra High"}]}
+            ]}},{"slug":"simple"}]},
+            {"instanceId":"other","models":[{"slug":"fixture","capabilities":{"optionDescriptors":[
+                {"type":"select","id":"effort","label":"Reasoning","options":[{"id":"low","label":"Low","isDefault":true}]}
+            ]}}]}
+        ]
+    })));
+    let list = Arc::make_mut(&mut a.list);
+    list.projects
+        .iter_mut()
+        .find(|p| p.id == "p")
+        .unwrap()
+        .model = json!({
+        "instanceId":"test","model":"fixture","options":[{"id":"reasoningEffort","value":"high"},{"id":"serviceTier","value":"fast"}]
+    });
+    for thread in list.threads.values_mut() {
+        let row = Arc::make_mut(thread);
+        row.provider = "test".into();
+        row.model = "fixture".into();
+        row.model_options = json!([{"id":"reasoningEffort","value":"high"}]);
+    }
+    a
+}
+
+fn choose_level(a: &mut App, index: usize) {
+    let state = a.effort_state().unwrap();
+    let choice = state
+        .control
+        .choice(state.model, &state.control.levels[index]);
+    act(a, Msg::Effort(choice));
+}
+
+#[test]
+fn project_reasoning_is_visible_and_the_override_stays_with_its_draft() {
+    let mut a = effort_app();
+    act(&mut a, Msg::NewIn("p".into()));
+    assert_eq!(a.effort_state().unwrap().label(), "High");
+    write(&mut a, "project work");
+    act(&mut a, Msg::Picker(Some(Picker::Model)));
+    choose_level(&mut a, 2);
+    assert_eq!(a.picker, Some(Picker::Model));
+    act(&mut a, Msg::Mode(t3::PermissionMode::AutoAcceptEdits));
+    act(&mut a, Msg::Picker(None));
+    assert_eq!(a.effort_state().unwrap().label(), "Extra High");
+    act(&mut a, Msg::NewIn("s".into()));
+    assert_eq!(a.effort_state().unwrap().label(), "Medium");
+    assert_eq!(a.launch.mode, t3::PermissionMode::Auto);
+    assert!(a.launch.effort.is_none());
+    act(&mut a, Msg::NewIn("p".into()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.t3 = Some(tx);
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    let Ok(t3::Action::Start(req)) = rx.try_recv() else {
+        panic!()
+    };
+    assert_eq!(
+        req.model_selection(&a.catalog).unwrap()["options"],
+        serde_json::json!([
+            {"id":"serviceTier","value":"fast"},{"id":"reasoningEffort","value":"xhigh"}
+        ])
+    );
+    assert_eq!(req.text, "project work");
+    assert_eq!(req.mode, t3::PermissionMode::AutoAcceptEdits);
+}
+
+#[test]
+fn model_picker_offers_only_the_selected_models_efforts_and_guards_late_clicks() {
+    let mut a = effort_app();
+    act(&mut a, Msg::Native(Native::Scratch));
+    act(&mut a, Msg::Picker(Some(Picker::Model)));
+    act(&mut a, Msg::Model(Some(("test".into(), "fixture".into()))));
+    assert_eq!(a.picker, Some(Picker::Model));
+    choose_level(&mut a, 2);
+    let old = a.launch.effort.clone().unwrap();
+    assert_eq!(a.picker, Some(Picker::Model));
+    act(&mut a, Msg::Model(Some(("other".into(), "fixture".into()))));
+    assert_eq!(a.effort_state().unwrap().label(), "Low");
+    assert!(a.launch.effort.is_none());
+    act(&mut a, Msg::Effort(old));
+    assert!(a.launch.effort.is_none() && !a.error.is_empty());
+    act(&mut a, Msg::Model(Some(("test".into(), "simple".into()))));
+    assert!(a.effort_state().is_none());
+    assert_eq!(a.picker, Some(Picker::Model));
+    act(&mut a, Msg::Model(None));
+    assert!(a.launch.effort.is_none());
+}
+
+#[test]
+fn followup_reasoning_is_local_to_its_thread_and_does_not_change_a_steer() {
+    let mut a = effort_app();
+    act(&mut a, Msg::Open("a".into()));
+    assert_eq!(a.effort_state().unwrap().label(), "High");
+    act(&mut a, Msg::Picker(Some(Picker::Model)));
+    choose_level(&mut a, 2);
+    act(&mut a, Msg::Open("b".into()));
+    assert_eq!(a.effort_state().unwrap().label(), "High");
+    act(&mut a, Msg::Open("a".into()));
+    assert_eq!(a.effort_state().unwrap().label(), "Extra High");
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.t3 = Some(tx);
+    Arc::make_mut(Arc::make_mut(&mut a.list).threads.get_mut("a").unwrap()).active_run =
+        "run".into();
+    write(&mut a, "steer");
+    act(&mut a, Msg::Send(t3::Delivery::Steer("run".into())));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(t3::Action::Message(_, t3::Delivery::Steer(_), _, None))
+    ));
+    act(
+        &mut a,
+        Msg::T3(t3::Event::Complete(t3::Outcome::Sent("a".into(), None))),
+    );
+    write(&mut a, "queue");
+    act(&mut a, Msg::Send(t3::Delivery::Queue("run".into())));
+    assert!(
+        matches!(rx.try_recv(), Ok(t3::Action::Message(_,t3::Delivery::Queue(_),_,Some(p))) if p.value == "xhigh")
+    );
+    act(
+        &mut a,
+        Msg::T3(t3::Event::Complete(t3::Outcome::Sent("a".into(), None))),
+    );
+    assert!(a.reply_efforts.is_empty());
+}
+
+#[test]
+fn browsing_another_account_cannot_apply_a_level_to_the_previous_one() {
+    let mut a = effort_app();
+    act(&mut a, Msg::Native(Native::Scratch));
+    act(&mut a, Msg::Picker(Some(Picker::Model)));
+    assert!(a.selected_model_visible());
+    act(&mut a, Msg::Profile(ModelScope::Profile("other".into())));
+    assert!(!a.selected_model_visible());
+    choose_level(&mut a, 2);
+    assert!(a.launch.effort.is_none());
+    assert_eq!(a.picker, Some(Picker::Model));
+    act(&mut a, Msg::Model(Some(("other".into(), "fixture".into()))));
+    assert!(a.selected_model_visible());
+    choose_level(&mut a, 0);
+    assert_eq!(a.launch.effort.unwrap().provider, "other");
+}
+
+#[test]
+fn browsing_or_dismissing_effort_leaves_the_environment_default_implicit() {
+    let mut a = effort_app();
+    act(&mut a, Msg::Native(Native::Scratch));
+    let before = a.launch.model_selection(&a.catalog).unwrap();
+    act(&mut a, Msg::Picker(Some(Picker::Model)));
+    assert_eq!(a.effort_state().unwrap().label(), "Medium");
+    act(&mut a, Msg::Back);
+    assert!(a.launch.effort.is_none() && a.launch.selection.is_none());
+    assert_eq!(before, a.launch.model_selection(&a.catalog).unwrap());
+    assert!(before["options"].is_null());
+}
+
+#[test]
+fn permission_changes_require_the_new_thread_model_picker_and_reset_after_send() {
+    use t3::PermissionMode::*;
+    let mut a = effort_app();
+    act(&mut a, Msg::Native(Native::Scratch));
+    assert_eq!(a.launch.mode, Auto);
+    act(&mut a, Msg::Mode(FullAccess));
+    assert_eq!(a.launch.mode, Auto);
+    act(&mut a, Msg::Picker(Some(Picker::Model)));
+    act(&mut a, Msg::Mode(ApprovalRequired));
+    act(&mut a, Msg::Filter("fixture".into()));
+    act(&mut a, Msg::Model(Some(("test".into(), "fixture".into()))));
+    choose_level(&mut a, 2);
+    assert_eq!(a.filter, "fixture");
+    assert_eq!(a.launch.mode, ApprovalRequired);
+    act(&mut a, Msg::Model(None));
+    assert_eq!(a.launch.mode, ApprovalRequired);
+    assert!(a.launch.effort.is_none() && a.launch.selection.is_none());
+    act(&mut a, Msg::Back);
+    act(&mut a, Msg::Mode(FullAccess));
+    assert_eq!(a.launch.mode, ApprovalRequired);
+    write(&mut a, "test");
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    act(
+        &mut a,
+        Msg::T3(t3::Event::Complete(t3::Outcome::Started("a".into(), None))),
+    );
+    assert_eq!(a.panel, Panel::Thread);
+    assert_eq!(a.launch.mode, Auto);
+    act(&mut a, Msg::Picker(Some(Picker::Model)));
+    act(&mut a, Msg::Mode(FullAccess));
+    assert_eq!(a.launch.mode, Auto);
+    choose_level(&mut a, 2);
+    assert!(a.picker.is_none());
+    act(&mut a, Msg::Native(Native::Scratch));
+    assert_eq!(a.launch.mode, Auto);
+    assert!(a.launch.effort.is_none());
+}
+
+#[test]
+fn offline_model_picker_can_set_permissions_without_starting_t3() {
+    let mut a = test_app();
+    a.online = false;
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.t3 = Some(tx);
+    act(&mut a, Msg::Native(Native::Scratch));
+    act(&mut a, Msg::Picker(Some(Picker::Model)));
+    act(&mut a, Msg::Mode(t3::PermissionMode::ApprovalRequired));
+    act(&mut a, Msg::Picker(None));
+    assert!(rx.try_recv().is_err());
+    write(&mut a, "test");
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    let Ok(t3::Action::Start(req)) = rx.try_recv() else {
+        panic!()
+    };
+    assert_eq!(req.mode, t3::PermissionMode::ApprovalRequired);
+    assert!(req.selection.is_none());
+}
+
+// Exercise the actual Iced hit regions even when the host monitor is wide.
+fn click_messages(app: &App, x: u32, y: u32) -> Vec<Msg> {
+    use iced::{
+        Event, Font, Pixels, Point, Renderer, Size,
+        advanced::{Layout, Shell, clipboard, layout, widget::Tree},
+        mouse,
+    };
+    let (w, h) = app.dimensions();
+    let mut view = app.view();
+    let mut tree = Tree::new(view.as_widget());
+    let renderer = Renderer::new(Font::with_name("Segoe UI"), Pixels(16.));
+    let size = Size::new(w as f32, h as f32);
+    let node = view
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &layout::Limits::new(size, size));
+    let layout = Layout::new(&node);
+    let cursor = mouse::Cursor::Available(Point::new(x as f32, y as f32));
+    let mut messages = Vec::new();
+    for event in [
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        view.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(event),
+            layout,
+            cursor,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &node.bounds(),
+        );
+    }
+    messages
+}
+
+fn click_app(app: &mut App, x: u32, y: u32) {
+    let mut messages = click_messages(app, x, y);
+    assert_eq!(messages.len(), 1, "Expected one click at {x}, {y}");
+    act(app, messages.pop().unwrap());
+}
+
+#[test]
+fn picking_a_desktop_machine_preserves_the_draft_and_targets_only_that_machine() {
+    for (floating, composing) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut a = project_app();
+        a.settings.floating = floating;
+        a.surface.display = Some(window::Display {
+            width: 1200,
+            height: 1080,
+            dpi: 96,
+            ..Default::default()
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.t3 = Some(tx);
+        for name in ["Laptop", "Workshop"] {
+            Arc::make_mut(&mut a.catalog).linked.push(t3::Environment {
+                id: name.into(),
+                label: name.into(),
+                machine: "laptop".into(),
+                projects: vec![t3::DesktopProject {
+                    id: "p".into(),
+                    title: "Atlas".into(),
+                    icon: t3::ProjectIcon::automatic("Atlas"),
+                    threads: vec![t3::DesktopThread {
+                        id: "a".into(),
+                        title: "Remote topic".into(),
+                    }],
+                }],
+            });
+        }
+        if composing {
+            act(&mut a, Msg::NewIn("p".into()));
+            write(&mut a, "Local unsent prompt");
+            act(&mut a, Msg::Picker(Some(Picker::Environment)));
+        } else {
+            act(&mut a, Msg::Browse(Some(Directory::Environments)));
+        }
+        let initial = a.launch.clone();
+        assert_eq!(rx.try_recv().unwrap(), t3::Action::RefreshEnvironments);
+        let offset = if floating && composing { 302 } else { 0 };
+        let top = if floating { 8 } else { 0 };
+        click_app(&mut a, offset + 85, top + 264);
+        assert_eq!(a.remote.as_deref(), Some("Workshop"));
+        assert!(rx.try_recv().is_err());
+        act(
+            &mut a,
+            Msg::OpenInDesktop("Laptop".into(), Some("a".into())),
+        );
+        act(&mut a, Msg::Send(t3::Delivery::Send));
+        assert!(rx.try_recv().is_err());
+        let x = if floating { 302 } else { 0 };
+        click_app(&mut a, x + 107, top + 209);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            t3::Action::DesktopEnvironment("Workshop".into(), Some("a".into()))
+        );
+        assert!(rx.try_recv().is_err());
+        act(&mut a, Msg::Back);
+        assert!(a.remote.is_none());
+        assert_eq!(initial, a.launch);
+        if composing {
+            assert_eq!(a.picker, Some(Picker::Environment));
+            assert_eq!(a.editor.text(), "Local unsent prompt");
+        } else {
+            assert_eq!(a.directory, Some(Directory::Environments));
+        }
+    }
+}
+
+#[test]
+fn local_scope_and_catalog_refresh_clear_a_stale_machine_view() {
+    let mut a = project_app();
+    a.settings.floating = true;
+    a.surface.display = Some(window::Display {
+        width: 1200,
+        height: 1080,
+        dpi: 96,
+        ..Default::default()
+    });
+    let original = a.catalog.clone();
+    Arc::make_mut(&mut a.catalog).linked.push(t3::Environment {
+        id: "away".into(),
+        label: "Workshop".into(),
+        ..Default::default()
+    });
+    act(&mut a, Msg::Browse(Some(Directory::Environments)));
+    act(&mut a, Msg::BrowseMachine("away".into()));
+    assert!(a.remote.is_some());
+    act(&mut a, Msg::Scope(Some("p".into())));
+    assert!(a.remote.is_none());
+    assert_eq!(a.project_filter.as_deref(), Some("p"));
+    act(&mut a, Msg::Browse(Some(Directory::Environments)));
+    act(&mut a, Msg::BrowseMachine("away".into()));
+    assert!(a.remote.is_some());
+    act(&mut a, Msg::T3(t3::Event::Online(original)));
+    assert!(a.remote.is_none());
+    assert_eq!(a.directory, Some(Directory::Environments));
+}
+
+#[test]
+fn narrow_model_picker_has_clickable_reasoning_and_permission_choices() {
+    use t3::PermissionMode::*;
+    for (width, floating, popup) in [(630, false, (502, 510)), (910, true, (800, 626))] {
+        let mut a = test_app();
+        a.settings.floating = floating;
+        a.surface.display = Some(window::Display {
+            width,
+            height: 1080,
+            dpi: 96,
+            ..Default::default()
+        });
+        let (events, _rx) = iced::futures::channel::mpsc::unbounded();
+        crate::demo::setup(&mut a, "reasoning", events);
+        assert!(!a.wide_model_picker());
+        assert_eq!(a.dimensions(), popup);
+        let (x, y) = if floating { (302, 8) } else { (0, 0) };
+        assert_eq!(a.effort_state().unwrap().label(), "Persistent");
+        click_app(&mut a, x + 385, y + 306);
+        assert_eq!(a.effort_state().unwrap().label(), "Extra High");
+        let (w, h) = a.dimensions();
+        for (right, expected) in [
+            (318, ApprovalRequired),
+            (226, AutoAcceptEdits),
+            (65, FullAccess),
+            (145, Auto),
+        ] {
+            click_app(&mut a, w - right, h - 34);
+            assert_eq!(a.launch.mode, expected);
+            assert_eq!(a.picker, Some(Picker::Model));
+        }
+        click_app(&mut a, w - 40, y + 77);
+        assert_eq!(a.picker, None);
+    }
+}
+
+#[test]
+fn accepted_model_and_reasoning_survive_restart_without_carrying_permissions() {
+    let mut a = effort_app();
+    act(&mut a, Msg::NewIn("p".into()));
+    act(&mut a, Msg::Picker(Some(Picker::Model)));
+    choose_level(&mut a, 2);
+    act(&mut a, Msg::Mode(t3::PermissionMode::FullAccess));
+    act(&mut a, Msg::Picker(None));
+    write(&mut a, "private prompt");
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    act(&mut a, Msg::T3(t3::Event::Failed("offline".into())));
+    assert!(a.settings.last_model.is_none());
+    let used =
+        t3::ModelPreference::capture(&a.catalog, &a.launch.model_selection(&a.catalog).unwrap())
+            .unwrap();
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    act(
+        &mut a,
+        Msg::T3(t3::Event::Complete(t3::Outcome::Started(
+            "a".into(),
+            Some(used),
+        ))),
+    );
+    let data = serde_json::to_string(&a.settings).unwrap();
+    for unexpected in [
+        "private prompt",
+        "serviceTier",
+        "full-access",
+        "workspaceRoot",
+    ] {
+        assert!(!data.contains(unexpected));
+    }
+    let mut resumed = effort_app();
+    resumed.settings = serde_json::from_str(&data).unwrap();
+    act(&mut resumed, Msg::Native(Native::Scratch));
+    assert_eq!(resumed.selection()["instanceId"], "test");
+    assert_eq!(resumed.selection()["model"], "fixture");
+    assert_eq!(resumed.effort_state().unwrap().label(), "Extra High");
+    assert_eq!(resumed.launch.mode, t3::PermissionMode::Auto);
+    assert_eq!(
+        resumed.launch.model_selection(&resumed.catalog).unwrap()["options"],
+        serde_json::json!([{"id":"reasoningEffort","value":"xhigh"}])
+    );
+    act(&mut resumed, Msg::NewIn("p".into()));
+    assert_eq!(resumed.effort_state().unwrap().label(), "Extra High");
+    assert_eq!(
+        resumed.launch.model_selection(&resumed.catalog).unwrap()["options"][0]["id"],
+        "serviceTier"
+    );
+    assert!(resumed.launch.worktree);
+    act(&mut resumed, Msg::Picker(Some(Picker::Model)));
+    act(&mut resumed, Msg::Model(None));
+    assert!(resumed.launch.effort.is_none());
+    assert_eq!(resumed.effort_state().unwrap().label(), "Medium");
+}
+
+#[test]
+fn accepted_followup_is_remembered_without_retargeting_another_draft() {
+    use serde_json::json;
+    let mut a = effort_app();
+    act(&mut a, Msg::NewIn("p".into()));
+    write(&mut a, "unfinished");
+    act(&mut a, Msg::Open("a".into()));
+    write(&mut a, "reply");
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    let accepted =
+        t3::ModelPreference::capture(&a.catalog, &json!({"instanceId":"other","model":"fixture"}))
+            .unwrap();
+    act(
+        &mut a,
+        Msg::T3(t3::Event::Complete(t3::Outcome::Sent(
+            "a".into(),
+            Some(accepted),
+        ))),
+    );
+    act(&mut a, Msg::Native(Native::Scratch));
+    assert_eq!(a.launch.project.as_deref(), Some("p"));
+    assert_eq!(a.editor.text(), "unfinished");
+    assert_eq!(a.effort_state().unwrap().label(), "High");
+    act(&mut a, Msg::NewIn("s".into()));
+    assert_eq!(a.selection()["instanceId"], "other");
+    assert_eq!(a.effort_state().unwrap().label(), "Low");
+    act(&mut a, Msg::Open("b".into()));
+    assert_eq!(a.effort_state().unwrap().label(), "High");
+}
+
+#[test]
+fn project_button_has_a_gutter_before_the_scrollbar() {
+    let mut a = project_app();
+    for i in 0..18 {
+        Arc::make_mut(&mut a.list)
+            .projects
+            .push(t3::Project::parse(&serde_json::json!({
+                "id": format!("p{i}"), "title":format!("More {i}")
+            })));
+    }
+    act(&mut a, Msg::Browse(Some(Directory::Projects)));
+    a.surface.display = Some(window::Display {
+        width: 1280,
+        height: 960,
+        dpi: 96,
+        ..Default::default()
+    });
+    for (floating, width, y) in [(false, 502, 238), (true, 301, 246)] {
+        a.settings.floating = floating;
+        let new_at = |x| {
+            click_messages(&a, x, y)
+                .iter()
+                .any(|m| matches!(m, Msg::NewIn(_)))
+        };
+        assert!(new_at(width - 52));
+        assert!(
+            !new_at(width - 22),
+            "The button extends into the scrollbar gutter"
+        );
+    }
+}
+
+#[test]
+fn only_the_sound_panel_can_toggle_the_microphone() {
+    let mut a = test_app();
+    a.audio = Arc::new(sound::Snapshot {
+        mic_id: Some("input".into()),
+        mic_muted: Some(false),
+        ..Default::default()
+    });
+    for x in [350, 365, 380, 395, 405, 415, 440] {
+        assert!(
+            !click_messages(&a, x, 23)
+                .iter()
+                .any(|m| matches!(m, Msg::Sound(sound::Command::SetMic { .. })))
+        );
+    }
+    click_app(&mut a, 405, 23);
+    assert_eq!(a.panel, Panel::Mixer);
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.sound = Some(tx);
+    click_app(&mut a, 225, 192);
+    assert!(
+        matches!(rx.try_recv(), Ok(sound::Command::SetMic { id, expected_muted: false, muted:true }) if id == "input")
+    );
+}
+
+#[test]
+fn agent_activity_prioritizes_decisions_and_recovers_after_resolution() {
+    let mut a = test_app();
+    assert_eq!(a.activity(), (Activity::Idle, 0, 0));
+    let mut list = t3::Sidebar::default();
+    for (id, status) in [
+        ("work", "running"),
+        ("old", "failed"),
+        ("other", "completed"),
+    ] {
+        list.threads.insert(
+            id.into(),
+            Arc::new(t3::Thread {
+                id: id.into(),
+                status: status.into(),
+                ..Default::default()
+            }),
+        );
+    }
+    a.list = Arc::new(list);
+    assert_eq!(a.activity(), (Activity::Working, 1, 0));
+    for kind in ["command", "user_input"] {
+        let row = Arc::make_mut(Arc::make_mut(&mut a.list).threads.get_mut("other").unwrap());
+        row.request = "req".into();
+        row.request_kind = kind.into();
+        assert_eq!(a.activity(), (Activity::Attention, 1, 1));
+        Arc::make_mut(Arc::make_mut(&mut a.list).threads.get_mut("other").unwrap())
+            .request
+            .clear();
+        assert_eq!(a.activity(), (Activity::Working, 1, 0));
+    }
+    a.alert = Some(("old".into(), "Error".into()));
+    assert_eq!(a.activity().0, Activity::Attention);
+    act(&mut a, Msg::Clear);
+    assert_eq!(a.activity().0, Activity::Working);
+    a.online = false;
+    assert_eq!(a.activity(), (Activity::Offline, 0, 0));
+}
+
+#[test]
+fn icon_choices_are_selectable_and_persist_without_touching_other_preferences() {
+    let mut a = test_app();
+    assert_eq!(a.settings.agent_icon, AgentIcon::Pip);
+    a.settings.chime = false;
+    act(&mut a, Msg::Panel(Panel::Settings));
+    for (i, icon) in AgentIcon::ALL.into_iter().enumerate() {
+        click_app(&mut a, 108, 223);
+        assert_eq!(a.picker, Some(Picker::Agent));
+        click_app(&mut a, 172, 171 + i as u32 * 65);
+        assert_eq!(a.picker, None);
+        let restored: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&a.settings).unwrap()).unwrap();
+        assert_eq!(restored.agent_icon, icon);
+        assert!(!restored.chime);
+    }
+}
+
+#[test]
+fn first_offline_send_uses_the_remembered_account_and_clears_only_its_own_draft() {
+    let catalog = effort_app().catalog;
+    let used = t3::ModelPreference::capture(
+        &catalog,
+        &serde_json::json!({"instanceId":"other","model":"fixture"}),
+    );
+    let mut a = test_app();
+    a.online = false;
+    a.settings.last_model = used.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.t3 = Some(tx);
+    act(&mut a, Msg::Native(Native::Scratch));
+    assert!(rx.try_recv().is_err());
+    write(&mut a, "offline scratch");
+    act(&mut a, Msg::Send(t3::Delivery::Send));
+    let t3::Action::Start(req) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    let mut unavailable = catalog.as_ref().clone();
+    unavailable.models.retain(|m| m.provider != "other");
+    assert!(
+        req.model_selection(&unavailable).is_err(),
+        "An offline send must not silently switch accounts"
+    );
+    let resolved = req.model_selection(&catalog).unwrap();
+    assert_eq!(resolved["instanceId"], "other");
+    assert_eq!(resolved["options"][0]["value"], "low");
+    act(&mut a, Msg::T3(t3::Event::Online(catalog)));
+    assert_eq!(a.selection()["instanceId"], "other");
+    act(
+        &mut a,
+        Msg::T3(t3::Event::Complete(t3::Outcome::Started("z".into(), used))),
+    );
+    assert_eq!(a.panel, Panel::Thread);
+    assert_eq!(a.current, "z");
+    assert!(a.editor.text().is_empty());
+}
+
+#[test]
+fn invalid_remembered_levels_do_not_reuse_a_different_profile_or_override_new_defaults() {
+    let mut a = effort_app();
+    let saved = t3::ModelPreference::capture(
+        &a.catalog,
+        &serde_json::json!({"instanceId":"other","model":"fixture"}),
+    )
+    .unwrap();
+    let mut catalog = a.catalog.as_ref().clone();
+    let model = catalog
+        .models
+        .iter_mut()
+        .find(|m| m.provider == "other")
+        .unwrap();
+    model.effort.as_mut().unwrap().levels[0].value = serde_json::json!("new");
+    let mut launch = t3::Launch::default();
+    launch.restore_model(&catalog, Some(&saved));
+    assert_eq!(
+        launch.model_selection(&catalog).unwrap()["instanceId"],
+        "other"
+    );
+    assert!(launch.effort.is_none());
+    for unavailable in ["hidden", "removed", "different environment"] {
+        let mut cfg = catalog.clone();
+        match unavailable {
+            "hidden" => {
+                cfg.models
+                    .iter_mut()
+                    .find(|m| m.provider == "other")
+                    .unwrap()
+                    .hidden = true
+            }
+            "removed" => cfg.models.retain(|m| m.provider != "other"),
+            _ => cfg.environment.id = "another".into(),
+        }
+        let mut fresh = t3::Launch::default();
+        fresh.restore_model(&cfg, Some(&saved));
+        assert!(fresh.selection.is_none() && fresh.effort.is_none());
+        assert_eq!(fresh.model_selection(&cfg).unwrap(), cfg.default);
+    }
+    a.settings.last_model = Some(saved);
+    act(&mut a, Msg::Native(Native::Scratch));
+    let mut changed = catalog;
+    changed.environment.id = "new environment".into();
+    assert!(a.launch.check_environment(&changed).is_err());
+}
+
+fn paired_app() -> (App, std::sync::mpsc::Receiver<t3::Action>) {
+    let mut app = project_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.t3 = Some(tx);
+    let catalog = Arc::make_mut(&mut app.catalog);
+    for id in ["away", "other"] {
+        catalog.peers.insert(id.into());
+        catalog.linked.push(t3::Environment {
+            id: id.into(),
+            label: id.into(),
+            ..Default::default()
+        });
+    }
+    (app, rx)
+}
+
+fn receive_remote(app: &mut App, id: &str) {
+    let catalog = t3::Catalog::parse(&serde_json::json!({
+        "environment":{"environmentId":id,"label":id},
+        "providers":[{"instanceId":"remote","displayName":"Remote profile","models":[{
+            "slug":"cloud","capabilities":{"optionDescriptors":[{"id":"reasoningEffort","type":"select","options":[
+                {"id":"high","label":"High"}
+            ]}]}
+        }]}]
+    }));
+    let mut live = t3::RemoteWorkspace {
+        host: "here".into(),
+        catalog,
+        projects: vec![t3::Project {
+            id: "p".into(),
+            title: "Remote Atlas".into(),
+            root: "/remote".into(),
+            ..Default::default()
+        }],
+    };
+    live.catalog.default = serde_json::Value::Null;
+    act(
+        app,
+        Msg::T3(t3::Event::RemoteProjects(
+            "here".into(),
+            id.into(),
+            Ok(Arc::new(live)),
+        )),
+    );
+}
+
+#[test]
+fn remote_project_from_picker_moves_prompt_without_inheriting_local_profile_or_auto() {
+    let (mut app, rx) = paired_app();
+    act(&mut app, Msg::NewIn("p".into()));
+    write(&mut app, "Take this draft to the other PC");
+    act(&mut app, Msg::Picker(Some(Picker::Environment)));
+    act(&mut app, Msg::BrowseMachine("away".into()));
+    assert_eq!(rx.try_recv().unwrap(), t3::Action::RefreshEnvironments);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        t3::Action::LoadRemote("here".into(), "away".into())
+    );
+    act(&mut app, Msg::NewOn("away".into(), Some("p".into())));
+    assert!(app.launch.remote.is_none());
+    receive_remote(&mut app, "away");
+    act(&mut app, Msg::NewOn("away".into(), Some("p".into())));
+    assert_eq!(app.editor.text(), "Take this draft to the other PC");
+    assert_eq!(app.launch.environment, "away");
+    assert_eq!(app.launch.project.as_deref(), Some("p"));
+    assert_eq!(app.launch.mode, t3::PermissionMode::ApprovalRequired);
+    assert!(!app.launch.worktree);
+    assert!(app.selection().is_null());
+    act(&mut app, Msg::Picker(Some(Picker::Model)));
+    act(&mut app, Msg::Mode(t3::PermissionMode::FullAccess));
+    assert_eq!(app.launch.mode, t3::PermissionMode::ApprovalRequired);
+    assert_eq!(app.visible_models()[0].0.name, "Remote profile");
+    act(
+        &mut app,
+        Msg::Model(Some(("remote".into(), "cloud".into()))),
+    );
+    let level = app.effort_state().unwrap();
+    let pick = level.control.choice(level.model, &level.control.levels[0]);
+    act(&mut app, Msg::Effort(pick.clone()));
+    act(&mut app, Msg::Picker(None));
+    act(&mut app, Msg::Send(t3::Delivery::Send));
+    let t3::Action::Start(req) = rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(req.environment, "away");
+    assert_eq!(req.remote.as_ref().unwrap().host, "here");
+    assert_eq!(req.effort.as_ref(), Some(&pick));
+    assert_eq!(req.text, "Take this draft to the other PC");
+    act(&mut app, Msg::T3(t3::Event::Failed("Unconfirmed".into())));
+    act(&mut app, Msg::Send(t3::Delivery::Send));
+    assert_eq!(rx.try_recv().unwrap(), t3::Action::Start(req));
+    let created = Arc::new(t3::RemoteStarted {
+        host: "here".into(),
+        environment: "away".into(),
+        thread: "xyz".into(),
+        title: "New work".into(),
+        project: Some("p".into()),
+        preference: t3::ModelPreference::capture(app.model_catalog(), app.selection()),
+    });
+    act(
+        &mut app,
+        Msg::T3(t3::Event::Complete(t3::Outcome::RemoteStarted(
+            created.clone(),
+        ))),
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "success must not open a local thread"
+    );
+    assert_eq!(app.remote.as_deref(), Some("away"));
+    assert_eq!(app.editor.text(), "");
+    assert_eq!(app.panel, Panel::Threads);
+    act(&mut app, Msg::OpenStarted("away".into()));
+    assert_eq!(rx.try_recv().unwrap(), t3::Action::DesktopStarted(created));
+    act(&mut app, Msg::NewOn("away".into(), None));
+    assert_eq!(app.selection()["model"], "cloud");
+    assert!(app.launch.project.is_none());
+    act(&mut app, Msg::Picker(Some(Picker::Environment)));
+    act(&mut app, Msg::Project(None));
+    assert_eq!(app.launch.environment, "here");
+    assert!(app.launch.remote.is_none());
+    assert_eq!(app.launch.mode, t3::PermissionMode::Auto);
+    assert!(app.selection().is_null());
+}
+
+#[test]
+fn remote_drafts_are_independent_and_stale_or_unlinked_targets_never_send() {
+    let (mut app, rx) = paired_app();
+    act(&mut app, Msg::NewIn("p".into()));
+    write(&mut app, "Keep local");
+    act(&mut app, Msg::Panel(Panel::Threads));
+    act(&mut app, Msg::Browse(Some(Directory::Environments)));
+    act(&mut app, Msg::BrowseMachine("away".into()));
+    act(&mut app, Msg::BrowseMachine("other".into()));
+    receive_remote(&mut app, "away");
+    act(&mut app, Msg::NewOn("away".into(), None));
+    assert_eq!(app.remote.as_deref(), Some("other"));
+    receive_remote(&mut app, "other");
+    act(&mut app, Msg::NewOn("other".into(), Some("p".into())));
+    assert_eq!(app.launch.environment, "other");
+    assert_eq!(app.editor.text(), "");
+    write(&mut app, "Keep remote");
+    act(&mut app, Msg::NewIn("p".into()));
+    assert_eq!(app.editor.text(), "Keep local");
+    act(&mut app, Msg::Picker(Some(Picker::Environment)));
+    act(&mut app, Msg::BrowseMachine("other".into()));
+    receive_remote(&mut app, "other");
+    act(&mut app, Msg::NewOn("other".into(), Some("p".into())));
+    assert_eq!(app.editor.text(), "Keep remote");
+    let _ = rx.try_iter().count();
+    let mut unlinked = (*app.catalog).clone();
+    unlinked.peers.clear();
+    act(&mut app, Msg::T3(t3::Event::Online(Arc::new(unlinked))));
+    act(&mut app, Msg::Send(t3::Delivery::Send));
+    assert!(!app.waiting && !app.error.is_empty());
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.editor.text(), "Keep remote");
+    assert_eq!(app.launch.environment, "other");
+}
+
+#[test]
+fn approved_link_while_browsing_loads_projects_without_a_second_refresh() {
+    let (mut app, rx) = paired_app();
+    let paired = app.catalog.clone();
+    Arc::make_mut(&mut app.catalog).peers.clear();
+    act(&mut app, Msg::Browse(Some(Directory::Environments)));
+    act(&mut app, Msg::BrowseMachine("away".into()));
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [t3::Action::RefreshEnvironments]
+    );
+    act(&mut app, Msg::Refresh);
+    assert_eq!(rx.try_recv().unwrap(), t3::Action::RefreshEnvironments);
+    act(&mut app, Msg::T3(t3::Event::Online(paired)));
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        t3::Action::LoadRemote("here".into(), "away".into())
+    );
+    assert!(app.remote_ready("away").is_none());
+    receive_remote(&mut app, "away");
+    assert!(app.remote_ready("away").is_some());
+    assert_eq!(app.panel, Panel::Threads);
 }

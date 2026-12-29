@@ -1,9 +1,21 @@
 use std::collections::HashMap;
+mod artwork;
+mod catalog;
+pub use catalog::*;
+mod desktop_cache;
 mod detail;
+mod effort;
+pub use effort::*;
+mod identity;
+mod preference;
+pub use preference::ModelPreference;
 mod sidebar;
 pub use detail::*;
+pub use identity::*;
 #[cfg(test)]
 mod integration;
+mod remote;
+pub use remote::{RemoteOrigin, RemoteStarted, RemoteWorkspace};
 mod transport;
 mod worker;
 pub use transport::{can_connect, desktop, home, local_port};

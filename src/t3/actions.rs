@@ -1,32 +1,86 @@
-use super::{Request, Response, Sidebar, Thread, array, text, transport::Link};
+use super::{
+    Catalog, EffortChoice, ModelPreference, Request, Response, Sidebar, Thread, array, text,
+    transport::Link,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Model {
-    pub provider: String,
-    pub display: String,
-    pub slug: String,
-    pub name: String,
-    pub selection: Value,
+/// Perch chooses a mode only for new threads. Existing turns keep T3's policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermissionMode {
+    ApprovalRequired,
+    AutoAcceptEdits,
+    #[default]
+    Auto,
+    FullAccess,
 }
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Catalog {
-    pub models: Vec<Model>,
-    pub default: Value,
-    pub mode: String,
-    pub scratch: String,
-}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Launch {
     pub text: String,
+    pub environment: String,
+    pub remote: Option<super::RemoteOrigin>,
     pub project: Option<String>,
     pub selection: Option<Value>,
+    pub effort: Option<EffortChoice>,
     pub worktree: bool,
     pub base_ref: String,
-    pub plan: bool,
-    pub mode: Option<String>,
+    pub deferred_model: Option<Box<ModelPreference>>,
+    pub mode: PermissionMode,
+}
+impl Launch {
+    pub(super) fn title(&self) -> String {
+        self.text
+            .split_whitespace()
+            .take(15)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(100)
+            .collect()
+    }
+
+    pub(super) fn workspace(&self) -> Value {
+        if self.project.is_some() && self.worktree {
+            let base = self.base_ref.trim();
+            json!({"type":"worktree","baseRef":if base.is_empty(){"HEAD"}else{base}})
+        } else {
+            json!({"type":"root"})
+        }
+    }
+
+    pub fn model_selection(&self, catalog: &Catalog) -> Result<Value> {
+        let deferred = self
+            .deferred_model
+            .as_ref()
+            .map(|saved| {
+                saved.resolve(catalog, self.selection.as_ref()).context(
+                    "The last model is unavailable. Check the model picker before sending again.",
+                )
+            })
+            .transpose()?;
+        let (base, effort) = match &deferred {
+            Some((model, choice)) => (*model, choice.as_ref()),
+            None => (
+                self.selection.as_ref().unwrap_or(&catalog.default),
+                self.effort.as_ref(),
+            ),
+        };
+        match effort {
+            Some(pick) => pick.apply(catalog, base),
+            None => Ok(base.clone()),
+        }
+    }
+
+    pub fn check_environment(&self, catalog: &Catalog) -> Result<()> {
+        ensure!(
+            self.environment.is_empty() || self.environment == catalog.environment.id,
+            "The T3 environment changed. Choose a project or Scratch again."
+        );
+        Ok(())
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Delivery {
@@ -47,83 +101,32 @@ pub enum Organize {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Start(Launch),
-    Message(String, Delivery, String),
+    Message(String, Delivery, String, Option<EffortChoice>),
     Manage(String, Organize),
     Reply(Box<Request>, Response),
     Diff(String, u64),
     Open(String),
     Hide,
     Desktop(String),
+    DesktopEnvironment(String, Option<String>),
+    DesktopStarted(std::sync::Arc<super::RemoteStarted>),
+    LoadRemote(String, String),
     Reconnect,
+    RefreshProjects,
+    RefreshModels,
+    RefreshEnvironments,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
-    Started(String),
-    Sent(String),
+    Started(String, Option<ModelPreference>),
+    RemoteStarted(std::sync::Arc<super::RemoteStarted>),
+    Sent(String, Option<ModelPreference>),
     Changed(String),
     Answered(String),
     Patch(String, u64, String),
     Desktop,
 }
 
-impl Catalog {
-    pub fn parse(v: &Value) -> Self {
-        let mut models = vec![];
-        let mut default = v["settings"]["defaultModelSelection"].clone();
-        for p in array(&v["providers"])
-            .iter()
-            .filter(|p| p["enabled"] != false && p["installed"] != false)
-        {
-            let provider = text(&p["instanceId"]);
-            for m in array(&p["models"]) {
-                let slug = text(&m["slug"]);
-                if slug.is_empty() {
-                    continue;
-                }
-                let selection = if default["instanceId"] == provider && default["model"] == slug {
-                    default.clone()
-                } else {
-                    json!({"instanceId":provider,"model":slug})
-                };
-                let display = p["displayName"].as_str().unwrap_or(provider);
-                if m["isDefault"] == true && default["model"].is_null() {
-                    default = selection.clone()
-                }
-                models.push(Model {
-                    provider: provider.to_string(),
-                    display: display.to_string(),
-                    slug: slug.into(),
-                    name: m["name"].as_str().unwrap_or(slug).into(),
-                    selection,
-                });
-            }
-        }
-        if default["model"].is_null() {
-            if let Some(m) = models.first() {
-                default = m.selection.clone()
-            }
-        } else if !models.iter().any(|m| m.selection == default) {
-            let provider = text(&default["instanceId"]).to_string();
-            let name = text(&default["model"]).to_string();
-            models.insert(
-                0,
-                Model {
-                    display: provider.clone(),
-                    provider,
-                    slug: name.clone(),
-                    name,
-                    selection: default.clone(),
-                },
-            );
-        }
-        Self {
-            models,
-            default,
-            mode: text(&v["settings"]["defaultRuntimeMode"]).into(),
-            scratch: text(&v["scratchWorkspaceRoot"]).into(),
-        }
-    }
-}
 pub(crate) fn uid() -> String {
     Uuid::new_v4().to_string()
 }
@@ -158,40 +161,25 @@ fn build_message(row: &Thread, delivery: Delivery, body: &str) -> Result<Value> 
 }
 fn launch_body(req: &Launch, project: &str, catalog: &Catalog, id: &str) -> Result<Value> {
     ensure!(!req.text.trim().is_empty(), "Write a prompt first.");
-    let selection = req.selection.as_ref().unwrap_or(&catalog.default);
+    let selection = req.model_selection(catalog)?;
     ensure!(
         selection["model"].is_string() && selection["instanceId"].is_string(),
         "Choose a model in T3 before starting work."
     );
-    let mode = req
-        .mode
-        .as_deref()
-        .filter(|s| {
-            matches!(
-                *s,
-                "approval-required" | "auto-accept-edits" | "auto" | "full-access"
-            )
-        })
-        .unwrap_or("approval-required");
-    let title = req
-        .text
-        .split_whitespace()
-        .take(15)
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(100)
-        .collect::<String>();
-    let workspace = if req.project.is_some() && req.worktree {
-        let base = req.base_ref.trim();
-        json!({"type":"worktree","baseRef":if base.is_empty(){"HEAD"}else{base}})
-    } else {
-        json!({"type":"root"})
-    };
+    if req.selection.is_some() || !catalog.profiles.is_empty() {
+        ensure!(
+            catalog
+                .profile(text(&selection["instanceId"]))
+                .is_some_and(|p| p.available),
+            "This provider profile is no longer available. Choose a model again."
+        );
+    }
+    let title = req.title();
+    let workspace = req.workspace();
     Ok(
         json!({"commandId":uid(),"creationSource":"web","threadId":id,"projectId":project,
-        "title":title,"generateTitle":true,"modelSelection":selection,"runtimeMode":mode,
-        "interactionMode":if req.plan{"plan"}else{"default"},
+        "title":title,"generateTitle":true,"modelSelection":selection,"runtimeMode":req.mode,
+        "interactionMode":"default",
         "workspaceStrategy":workspace,
         "initialMessage":{"messageId":uid(),"text":req.text,"attachments":[]}}),
     )
@@ -250,6 +238,11 @@ pub(crate) fn perform(link: &mut Link, s: &Sidebar, cfg: &Catalog, a: &Action) -
     };
     Ok(match a {
         Action::Start(req) => {
+            ensure!(
+                req.remote.is_none(),
+                "A remote draft cannot run on this PC."
+            );
+            req.check_environment(cfg)?;
             let project = if let Some(id) = &req.project {
                 ensure!(
                     s.project(id).is_some(),
@@ -263,15 +256,14 @@ pub(crate) fn perform(link: &mut Link, s: &Sidebar, cfg: &Catalog, a: &Action) -
                     .to_string()
             };
             let id = uid();
-            let result = link.call(
-                "orchestration.launchThread",
-                launch_body(req, &project, cfg, &id)?,
-            )?;
+            let body = launch_body(req, &project, cfg, &id)?;
+            let used = ModelPreference::capture(cfg, &body["modelSelection"]);
+            let result = link.call("orchestration.launchThread", body)?;
             ensure!(
                 result["threadId"] == id,
                 "Check the newly created thread in T3."
             );
-            Outcome::Started(id)
+            Outcome::Started(id, used)
         }
         Action::Manage(id, op) => {
             ensure!(
@@ -281,9 +273,28 @@ pub(crate) fn perform(link: &mut Link, s: &Sidebar, cfg: &Catalog, a: &Action) -
             link.call(DISPATCH, manage(get(id)?, op.clone())?)?;
             Outcome::Changed(id.clone())
         }
-        Action::Message(id, how, body) => {
-            link.call(DISPATCH, build_message(get(id)?, how.clone(), body)?)?;
-            Outcome::Sent(id.clone())
+        Action::Message(id, how, body, effort) => {
+            let row = get(id)?;
+            let mut packet = build_message(row, how.clone(), body)?;
+            let mut selection =
+                json!({"instanceId":row.provider, "model":row.model, "options":row.model_options});
+            if let Some(pick) = effort {
+                ensure!(
+                    !matches!(how, Delivery::Steer(_)),
+                    "Steering cannot change a running turn’s effort."
+                );
+                // Merge with the latest server options so a concurrent change
+                // to an unrelated setting is not overwritten by an older draft.
+                selection = pick.apply(cfg, &selection)?;
+                packet["modelSelection"] = selection.clone();
+            }
+            link.call(DISPATCH, packet)?;
+            let used = if matches!(how, Delivery::Steer(_)) {
+                None
+            } else {
+                ModelPreference::capture(cfg, &selection)
+            };
+            Outcome::Sent(id.clone(), used)
         }
         Action::Reply(request, response) => {
             let thread = get(&request.thread)?;
@@ -480,6 +491,31 @@ mod tests {
         }
     }
     #[test]
+    fn permission_overrides_are_explicit_and_independent_of_the_desktop_default() {
+        let catalog = Catalog {
+            default: json!({"instanceId":"fixture","model":"demo"}),
+            mode: "full-access".into(),
+            ..Default::default()
+        };
+        let mut req = Launch {
+            text: "test".into(),
+            ..Default::default()
+        };
+        let packet = |req: &Launch| launch_body(req, "scratch", &catalog, "id").unwrap();
+        assert_eq!(packet(&req)["runtimeMode"], "auto");
+        for (mode, wire) in [
+            (PermissionMode::ApprovalRequired, "approval-required"),
+            (PermissionMode::AutoAcceptEdits, "auto-accept-edits"),
+            (PermissionMode::FullAccess, "full-access"),
+            (PermissionMode::Auto, "auto"),
+        ] {
+            req.mode = mode;
+            assert_eq!(packet(&req)["runtimeMode"], wire);
+        }
+        assert_eq!(catalog.mode, "full-access");
+    }
+
+    #[test]
     fn t3_scratch_is_never_a_worktree() {
         let c = Catalog {
             default: json!({"instanceId":"codex","model":"demo"}),
@@ -493,11 +529,16 @@ mod tests {
         let l = launch_body(&req, "scratch", &c, "id").unwrap();
         assert_eq!(l["workspaceStrategy"]["type"], "root");
         assert_eq!(l["initialMessage"]["text"], "try this");
-        assert_eq!(l["runtimeMode"], "approval-required");
+        assert_eq!(l["runtimeMode"], "auto");
+        assert_eq!(l["interactionMode"], "default");
         let project = Launch {
             project: Some("project".into()),
             ..req
         };
+        assert_eq!(
+            launch_body(&project, "project", &c, "id").unwrap()["runtimeMode"],
+            "auto"
+        );
         assert_eq!(
             launch_body(&project, "project", &c, "id").unwrap()["workspaceStrategy"]["type"],
             "worktree"
@@ -506,5 +547,62 @@ mod tests {
             launch_body(&project, "project", &c, "id").unwrap()["workspaceStrategy"]["baseRef"],
             "HEAD"
         );
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn same_model_has_separate_profiles_badges_preferences_and_launch_ids() {
+        let catalog = Catalog::parse(&json!({
+            "settings":{
+                "providerInstances":{"dev":{"displayName":"Claude (Dev)","accentColor":"#ffde00"}},
+                "providerModelPreferences":{"dev":{"hiddenModels":["legacy"],"modelOrder":["lite","opus"]}},
+                "favorites":[{"provider":"dev","model":"opus"}],
+                "defaultModelSelection":{"instanceId":"dev","model":"opus","options":{"effort":"high"}}
+            },
+            "providers":[
+                {"driver":"codex","instanceId":"codex","displayName":"Codex","models":[{"slug":"solo"}]},
+                {"driver":"claudeAgent","instanceId":"dev","models":[{"slug":"opus"},{"slug":"legacy"},{"slug":"lite"}]},
+                {"driver":"claudeAgent","instanceId":"claudeAgent","displayName":"Claude (Studio)","accentColor":"#A000FF","models":[{"slug":"opus"},{"slug":"legacy"}]},
+                {"driver":"codex","instanceId":"hidden","enabled":false,"models":[{"slug":"secret"}]}
+            ]
+        }));
+        let badges = catalog
+            .profiles
+            .iter()
+            .map(|p| p.initials.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(badges, ["CO", "CS", "CD"]);
+        assert_eq!(catalog.profile("dev").unwrap().accent, Some(0xffde00));
+        assert_eq!(catalog.profile("dev").unwrap().name, "Claude (Dev)");
+        assert_eq!(
+            catalog
+                .models
+                .iter()
+                .filter(|m| m.provider == "dev" && !m.hidden)
+                .map(|m| m.slug.as_str())
+                .collect::<Vec<_>>(),
+            ["lite", "opus"]
+        );
+        assert!(catalog.model("dev", "opus").unwrap().favorite);
+        assert!(!catalog.model("claudeAgent", "opus").unwrap().favorite);
+        assert!(!catalog.model("claudeAgent", "legacy").unwrap().hidden);
+        for provider in ["dev", "claudeAgent"] {
+            let selection = catalog.model(provider, "opus").unwrap().selection.clone();
+            let req = Launch {
+                text: "test".into(),
+                selection: Some(selection),
+                ..Default::default()
+            };
+            let packet = launch_body(&req, "test", &catalog, "thread").unwrap();
+            assert_eq!(packet["modelSelection"]["instanceId"], provider);
+            assert_eq!(
+                packet["modelSelection"]["options"]["effort"].as_str(),
+                (provider == "dev").then_some("high")
+            );
+        }
     }
 }

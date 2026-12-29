@@ -27,6 +27,9 @@ impl App {
         if request.is_none() && self.tab == Tab::Review {
             self.tab = Tab::Chat
         }
+        if self.tab != Tab::Chat && self.picker == Some(Picker::Model) {
+            self.picker = None;
+        }
         if self
             .detail
             .as_ref()
@@ -49,24 +52,108 @@ impl App {
     }
     fn on_t3(&mut self, event: Event) -> Task<Msg> {
         match event {
+            Event::Artwork(key, pixels) => {
+                if self
+                    .list
+                    .projects
+                    .iter()
+                    .any(|p| p.favicon.as_ref() == Some(&key))
+                {
+                    if let Some(image) = pixels {
+                        self.artwork.insert(
+                            key,
+                            iced::widget::image::Handle::from_rgba(
+                                image.width(),
+                                image.height(),
+                                image.as_raw().clone(),
+                            ),
+                        );
+                    } else {
+                        self.artwork.remove(&key);
+                    }
+                }
+            }
+            Event::RemoteProjects(host, id, result) => self.receive_machine(host, id, result),
             Event::Online(catalog) => {
+                if self.remote.as_ref().is_some_and(|id| {
+                    !catalog.linked.iter().any(|e| &e.id == id)
+                        || self.catalog.environment.id != catalog.environment.id
+                }) {
+                    self.remote = None;
+                }
+                if self.catalog.environment.id != catalog.environment.id {
+                    if self.catalog.environment.id.is_empty() {
+                        self.bind_initial_scratch(&catalog.environment.id);
+                    }
+                    self.machines.started.clear();
+                    self.machines.loading.clear();
+                    self.machines.errors.clear();
+                    self.artwork.clear();
+                    self.reply_efforts.clear();
+                    self.project_filter = None;
+                }
+                self.reply_efforts.retain(|_, pick| {
+                    catalog
+                        .model(&pick.provider, &pick.model)
+                        .is_some_and(|m| pick.valid_for(m))
+                });
+                let newly_linked = self.remote.clone().filter(|id| {
+                    catalog.peers.contains(id) && (!self.online || !self.catalog.peers.contains(id))
+                });
                 self.catalog = catalog;
+                if let Some(saved) = self.launch.deferred_model.take() {
+                    self.launch.restore_model(&self.catalog, Some(&saved));
+                }
+                if self.choosing_launch_model()
+                    && matches!(&self.model_scope, ModelScope::Profile(id) if self.model_catalog().profile(id).is_none())
+                {
+                    self.model_scope = self.selected_scope();
+                }
                 self.online = true;
+                if let Some(id) = newly_linked {
+                    self.load_machine(&id);
+                }
                 self.connection.clear();
-                self.progress.clear();
+                if !self.waiting {
+                    self.progress.clear();
+                }
             }
             Event::Offline(message) => {
+                if self.panel == Panel::Thread && self.picker == Some(Picker::Model) {
+                    self.picker = None;
+                }
                 self.connection = message;
                 self.online = false;
                 self.invalidate_detail();
-                self.waiting = false;
-                self.progress.clear();
+                self.machines.loading.clear();
+                if !self.sending.as_ref().is_some_and(|s| s.remote) {
+                    self.waiting = false;
+                    self.progress.clear();
+                    self.sending = None;
+                }
                 self.alert = None;
                 self.initial_tab = true;
-                self.sending = None;
             }
             Event::Progress(message) => self.progress = message,
             Event::List(list, ids) => {
+                self.artwork.retain(|key, _| {
+                    list.projects
+                        .iter()
+                        .any(|p| p.favicon.as_ref() == Some(key))
+                });
+                if self
+                    .project_filter
+                    .as_ref()
+                    .is_some_and(|id| list.project(id).is_none())
+                {
+                    self.project_filter = None;
+                    self.limits.clear();
+                }
+                self.reply_efforts.retain(|id, pick| {
+                    list.threads
+                        .get(id)
+                        .is_some_and(|row| row.provider == pick.provider && row.model == pick.model)
+                });
                 self.list = list;
                 if self.reading_thread()
                     && self.row().is_none_or(|r| r.detached)
@@ -115,17 +202,69 @@ impl App {
                     self.waiting = false;
                     self.progress.clear()
                 }
+                // Restore the next draft from the acknowledged selection. Save
+                // after navigation so a write error remains visible.
+                let save_model = match &what {
+                    Outcome::RemoteStarted(receipt) => {
+                        let models = &mut self.settings.remote_models;
+                        let id = &receipt.environment;
+                        if models.get(id) == receipt.preference.as_ref() {
+                            false
+                        } else {
+                            if let Some(p) = &receipt.preference {
+                                models.insert(id.clone(), p.clone());
+                            } else {
+                                models.remove(id);
+                            }
+                            true
+                        }
+                    }
+                    Outcome::Started(_, Some(used)) | Outcome::Sent(_, Some(used))
+                        if self.settings.last_model.as_ref() != Some(used) =>
+                    {
+                        self.settings.last_model = Some(used.clone());
+                        true
+                    }
+                    _ => false,
+                };
                 match what {
-                    Outcome::Started(id) => {
-                        self.clear_sent();
-                        self.launch = t3::Launch::default();
-                        if self.panel == Panel::Scratch {
+                    Outcome::RemoteStarted(created) => {
+                        let current = self.clear_sent();
+                        let id = created.environment.clone();
+                        let same_host = self.catalog.environment.id == created.host;
+                        if same_host {
+                            self.machines.started.insert(id.clone(), created);
+                        }
+                        if current {
+                            self.reset_composer();
+                            if self.panel == Panel::Scratch && same_host {
+                                self.goto(Panel::Threads);
+                                self.directory = Some(Directory::Environments);
+                                self.remote = Some(id);
+                                if save_model {
+                                    self.save_settings();
+                                }
+                                return operation::snap_to(
+                                    "desktop-projects",
+                                    iced::widget::scrollable::RelativeOffset::START,
+                                );
+                            }
+                        }
+                    }
+                    Outcome::Started(id, _) => {
+                        let current = self.clear_sent();
+                        if current {
+                            self.reset_composer();
+                        }
+                        if current && self.panel == Panel::Scratch {
                             self.open(id);
                         } else if self.panel != Panel::Thread {
                             self.dispatch(Action::Hide)
                         }
                     }
-                    Outcome::Sent(_) => self.clear_sent(),
+                    Outcome::Sent(..) => {
+                        self.clear_sent();
+                    }
                     Outcome::Answered(id) if id == self.current => {
                         self.invalidate_detail();
                         self.tab = Tab::Chat;
@@ -147,6 +286,9 @@ impl App {
                         );
                     }
                     _ => {}
+                }
+                if save_model {
+                    self.save_settings();
                 }
             }
             Event::PatchError(id, to, error) => {
@@ -205,11 +347,7 @@ impl App {
             Msg::Close
                 | Msg::Back
                 | Msg::Native(Native::Toggle)
-                | Msg::Sound(
-                    sound::Command::Next
-                        | sound::Command::PlayPause
-                        | sound::Command::SetMic { .. }
-                )
+                | Msg::Sound(sound::Command::Next | sound::Command::PlayPause)
         );
         let mut task = Task::none();
         match msg {
@@ -231,12 +369,18 @@ impl App {
             }
             Msg::Blur => {}
             Msg::Close => self.goto(Panel::Compact),
+            Msg::Back if self.remote.is_some() => {
+                self.remote = None;
+                self.project_query.clear();
+            }
             Msg::Back => {
-                if self.review.confirm.take().is_some() {
+                if self.directory.take().is_some() {
+                    self.project_query.clear();
+                } else if self.review.confirm.take().is_some() {
                     self.error.clear()
                 } else if self.picker.take().is_some() {
                     self.filter.clear();
-                    if self.panel == Panel::Scratch {
+                    if matches!(self.panel, Panel::Scratch | Panel::Thread) {
                         task = Self::focus_editor()
                     }
                 } else if self.panel == Panel::Settings {
@@ -257,6 +401,8 @@ impl App {
                 let was = self.attention && matches!(self.panel, Panel::Threads | Panel::Thread);
                 self.goto(Panel::Threads);
                 self.attention = !was;
+                self.project_filter = None;
+                self.limits.clear();
                 self.search.clear();
                 task = operation::snap_to("list", iced::widget::scrollable::RelativeOffset::START);
             }
@@ -290,6 +436,91 @@ impl App {
                     *self.limits.entry(s).or_insert(45) += 60
                 }
             }
+            Msg::Browse(page) => {
+                self.directory = page;
+                self.remote = None;
+                self.project_query.clear();
+                self.picker = None;
+                if page == Some(Directory::Environments) && self.online && !self.waiting {
+                    self.dispatch(Action::RefreshEnvironments);
+                }
+                if page == Some(Directory::Projects) {
+                    task = operation::focus("project-query");
+                }
+            }
+            Msg::BrowseMachine(id) => {
+                if (self.directory == Some(Directory::Environments)
+                    || self.picker == Some(Picker::Environment))
+                    && self.catalog.linked.iter().any(|e| e.id == id)
+                {
+                    self.load_machine(&id);
+                    self.remote = Some(id);
+                    self.filter.clear();
+                    self.project_query.clear();
+                    task = operation::snap_to(
+                        "desktop-projects",
+                        iced::widget::scrollable::RelativeOffset::START,
+                    );
+                }
+            }
+            Msg::NewOn(id, project) => {
+                if self.remote.as_ref() == Some(&id)
+                    && !self.waiting
+                    && let Some(live) = self.remote_ready(&id)
+                    && project
+                        .as_ref()
+                        .is_none_or(|p| live.projects.iter().any(|item| item.id == *p))
+                {
+                    let composing =
+                        self.panel == Panel::Scratch && self.picker == Some(Picker::Environment);
+                    task = self.nav(Panel::Scratch);
+                    self.choose_destination(Some(id), project, composing);
+                }
+            }
+            Msg::OpenStarted(id) => {
+                if self.online
+                    && !self.waiting
+                    && self.remote.as_ref() == Some(&id)
+                    && let Some(receipt) = self.machines.started.get(&id)
+                {
+                    self.dispatch(Action::DesktopStarted(receipt.clone()));
+                }
+            }
+            Msg::OpenInDesktop(id, thread) => {
+                if !self.waiting && self.online && self.remote.as_ref() == Some(&id) {
+                    self.dispatch(Action::DesktopEnvironment(id, thread))
+                }
+            }
+            Msg::FindProject(q) => {
+                self.project_query = q;
+                task = operation::snap_to(
+                    if self.remote.is_some() {
+                        "desktop-projects"
+                    } else {
+                        "directory"
+                    },
+                    iced::widget::scrollable::RelativeOffset::START,
+                )
+            }
+            Msg::Scope(id) => {
+                self.remote = None;
+                self.project_filter = id.filter(|id| self.list.project(id).is_some());
+                self.directory = None;
+                self.project_query.clear();
+                self.search.clear();
+                self.attention = false;
+                self.limits.clear();
+                task = operation::snap_to("list", iced::widget::scrollable::RelativeOffset::START);
+            }
+            Msg::NewIn(id) => {
+                if let Some(project) = self.list.project(&id) {
+                    let target = (!project.scratch).then_some(id);
+                    task = self.nav(Panel::Scratch);
+                    self.choose_project(target, false);
+                } else {
+                    self.error = "That project is no longer available.".into();
+                }
+            }
             Msg::Search(q) => {
                 self.search = q;
                 self.limits.clear();
@@ -305,46 +536,108 @@ impl App {
                     self.folded.insert(label);
                 }
             }
-            Msg::Edit(action) => self.editor.perform(action),
+            Msg::Edit(action) => {
+                self.editor.perform(action);
+                if self.panel == Panel::Scratch
+                    && self.launch.environment.is_empty()
+                    && !self.editor.text().is_empty()
+                {
+                    self.launch
+                        .environment
+                        .clone_from(&self.catalog.environment.id);
+                }
+            }
+            Msg::AllowRetry => {
+                if !self.waiting
+                    && self.remote_draft()
+                    && let Some(origin) = &self.launch.remote
+                    && origin.submitted()
+                {
+                    self.launch.remote = Some(t3::RemoteOrigin::new(&origin.host));
+                    self.error.clear();
+                    task = Self::focus_editor();
+                }
+            }
             Msg::Send(how) => self.send(how),
+            Msg::Picker(Some(Picker::Project))
+                if self.remote_draft() && self.picker != Some(Picker::Environment) =>
+            {
+                let id = self.launch.environment.clone();
+                self.picker = Some(Picker::Environment);
+                self.directory = None;
+                self.filter.clear();
+                self.project_query.clear();
+                self.load_machine(&id);
+                self.remote = Some(id);
+                task = operation::snap_to(
+                    "desktop-projects",
+                    iced::widget::scrollable::RelativeOffset::START,
+                );
+            }
             Msg::Picker(picker) => {
+                self.directory = None;
+                self.remote = None;
+                self.project_query.clear();
                 self.filter.clear();
                 self.picker = picker;
-                if matches!(picker, Some(Picker::Project | Picker::Model)) {
+                if picker == Some(Picker::Environment) && self.online && !self.waiting {
+                    self.dispatch(Action::RefreshEnvironments);
+                }
+                if picker == Some(Picker::Model) {
+                    if self.panel == Panel::Scratch {
+                        self.model_scope = self.selected_scope();
+                    }
+                    if self.online && !self.waiting && !self.remote_draft() {
+                        self.dispatch(Action::RefreshModels);
+                    }
+                }
+                if self.panel == Panel::Scratch
+                    && matches!(picker, Some(Picker::Project | Picker::Model))
+                {
                     task = operation::focus("filter")
                 }
-                if self.panel == Panel::Scratch && picker.is_none() {
+                if matches!(self.panel, Panel::Scratch | Panel::Thread) && picker.is_none() {
                     task = Self::focus_editor()
                 }
             }
             Msg::Project(id) => {
                 self.picker = None;
-                self.launch.project = id;
-                self.launch.base_ref.clear();
-                let project = self
-                    .launch
-                    .project
-                    .as_ref()
-                    .and_then(|id| self.list.project(id));
-                self.launch.worktree = project.is_some_and(|p| p.worktree);
-                self.launch.selection = project
-                    .map(|p| p.model.clone())
-                    .filter(|m| m["model"].is_string() && m["instanceId"].is_string());
+                self.remote = None;
+                self.error.clear();
+                self.choose_project(id, true);
                 task = Self::focus_editor()
             }
-            Msg::Model(i) => {
-                self.picker = None;
-                self.launch.selection = i
-                    .and_then(|i| self.catalog.models.get(i))
-                    .map(|m| m.selection.clone());
-                task = Self::focus_editor()
+            Msg::Profile(scope) if self.choosing_launch_model() => {
+                self.model_scope = scope;
+                self.filter.clear();
+                task = Task::batch([
+                    operation::focus("filter"),
+                    operation::snap_to("chooser", iced::widget::scrollable::RelativeOffset::START),
+                ]);
             }
-            Msg::Mode(mode) => {
-                self.launch.mode = Some(mode.into());
-                self.picker = None;
-                task = Self::focus_editor()
+            Msg::Model(key) if self.choosing_launch_model() => {
+                let reset = key.is_none();
+                if self.select_model(key) {
+                    if reset || !self.selected_model_visible() {
+                        self.filter.clear();
+                        self.model_scope = self.selected_scope();
+                    }
+                    task = operation::snap_to(
+                        "levels",
+                        iced::widget::scrollable::RelativeOffset::START,
+                    );
+                }
             }
-            Msg::Plan => self.launch.plan = !self.launch.plan,
+            Msg::Effort(pick) => {
+                if self.select_effort(pick) && self.panel == Panel::Thread {
+                    self.picker = None;
+                    task = Self::focus_editor()
+                }
+            }
+            Msg::Mode(mode) if self.choosing_launch_model() && !self.remote_draft() => {
+                self.launch.mode = mode;
+            }
+            Msg::Model(_) | Msg::Profile(_) | Msg::Mode(_) => {}
             Msg::Worktree if self.launch.project.is_some() => {
                 self.launch.worktree = !self.launch.worktree
             }
@@ -368,7 +661,18 @@ impl App {
             Msg::Desktop => {}
             Msg::Refresh => {
                 self.error.clear();
-                if self.panel == Panel::Thread {
+                if self.online
+                    && let Some(id) = self.remote.clone()
+                {
+                    self.dispatch(Action::RefreshEnvironments);
+                    self.load_machine(&id);
+                } else if self.directory.is_some() || self.picker == Some(Picker::Environment) {
+                    self.dispatch(if self.online {
+                        Action::RefreshProjects
+                    } else {
+                        Action::Reconnect
+                    });
+                } else if self.panel == Panel::Thread {
                     self.open(self.current.clone())
                 } else {
                     self.dispatch(Action::Reconnect)
@@ -476,6 +780,11 @@ impl App {
             Msg::Chime => {
                 self.settings.chime = !self.settings.chime;
                 self.save_settings()
+            }
+            Msg::AgentIcon(icon) => {
+                self.settings.agent_icon = icon;
+                self.picker = None;
+                self.save_settings();
             }
             Msg::Shortcut(i) => {
                 if i < window::HOTKEYS.len() {

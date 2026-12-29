@@ -11,11 +11,19 @@ anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+leveldb-core = "0.1.2"
+snap = "1"
 uuid = { version = "1", features = ["v4"] }
-iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "tokio", "svg", "advanced"] }
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "tokio", "svg", "image-without-codecs", "advanced"] }
 raw-window-handle = "0.6"
 tokio = { version = "1", features = ["time", "rt-multi-thread"] }
 png = "0.18"
+image = { version = "0.25", default-features = false, features = ["ico", "png", "jpeg", "gif", "webp"] }
+resvg = { version = "0.45", default-features = false }
+lucide-static-svg = "1"
+unicode-normalization = "0.1"
+unicode-script = "0.5"
+unicode-segmentation = "1"
 windows-core = "0.62.2"
 windows-future = "0.3.2"
 windows = { version = "0.62.2", features = [

@@ -101,23 +101,29 @@ impl App {
             Some(false) => ("On", "mic", GREEN),
             None => ("Unavailable", "mic", MUTED),
         };
+        let mut mic = row![
+            icon(icon_name, 18, fg),
+            strong("Windows default mic", 13, INK),
+            space(),
+            strong(name, 13, fg)
+        ]
+        .spacing(10)
+        .align_y(Center);
+        let toggle = data.toggle_mic().map(Msg::Sound);
+        if toggle.is_some() {
+            let on = data.mic_muted == Some(false);
+            let knob = fill(Space::new(), if on { DARK } else { SOFT }, 6)
+                .width(12)
+                .height(12);
+            mic = mic.push(
+                fill(knob, if on { GREEN } else { LINE }, 9)
+                    .padding(3)
+                    .width(32)
+                    .align_x(if on { iced::Right } else { iced::Left }),
+            );
+        }
         body = body
-            .push(
-                btn(
-                    row![
-                        icon(icon_name, 18, fg),
-                        strong("Windows default mic", 13, INK),
-                        space(),
-                        strong(name, 13, fg)
-                    ]
-                    .spacing(10)
-                    .align_y(Center),
-                    data.toggle_mic().map(Msg::Sound),
-                    PLATE,
-                )
-                .padding([10, 13])
-                .width(Fill),
-            )
+            .push(btn(mic, toggle, PLATE).padding([10, 13]).width(Fill))
             .push(rule());
         body = body.push(row![
             subheading("App volume"),
@@ -133,7 +139,7 @@ impl App {
         if data.apps.is_empty() {
             apps = apps.push(label("No app sessions on this output.", 13, MUTED))
         }
-        body = body.push(scroll(container(apps).padding([0, 5]), "apps"));
+        body = body.push(scroll(apps, "apps"));
         container(body)
             .padding([15, 18])
             .width(Fill)
@@ -142,6 +148,9 @@ impl App {
     }
     pub(super) fn preferences(&self) -> El<'_> {
         let p = &self.settings;
+        if self.picker == Some(Picker::Agent) {
+            return self.agent_picker();
+        }
         if self.picker == Some(Picker::Shortcut) {
             let mut opts = column![header("Scratch shortcut", Msg::Picker(None), None)].spacing(8);
             for (i, name) in HOTKEYS.iter().enumerate() {
@@ -194,6 +203,7 @@ impl App {
                 layout(true, "Floating", "Pill with a wider split view")
             ]
             .spacing(9),
+            self.agent_setting(),
             rule(),
             btn(
                 row![

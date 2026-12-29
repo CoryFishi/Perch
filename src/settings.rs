@@ -2,12 +2,40 @@ use perch::platform::window::HOTKEYS;
 use serde::{Deserialize, Serialize};
 use std::{io, path::PathBuf};
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentIcon {
+    #[default]
+    Pip,
+    Byte,
+    Scout,
+    Owl,
+}
+
+impl AgentIcon {
+    pub const ALL: [Self; 4] = [Self::Pip, Self::Byte, Self::Scout, Self::Owl];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pip => "Pip",
+            Self::Byte => "Byte",
+            Self::Scout => "Scout",
+            Self::Owl => "Owl",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub floating: bool,
     pub shortcut: usize,
     pub chime: bool,
+    pub agent_icon: AgentIcon,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_model: Option<perch::t3::ModelPreference>,
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub remote_models: std::collections::HashMap<String, perch::t3::ModelPreference>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -15,11 +43,17 @@ impl Default for Settings {
             floating: false,
             shortcut: 0,
             chime: true,
+            agent_icon: AgentIcon::default(),
+            last_model: None,
+            remote_models: Default::default(),
         }
     }
 }
 impl Settings {
     fn path() -> io::Result<PathBuf> {
+        if let Some(dir) = std::env::var_os("PERCH_CONFIG_DIR").filter(|p| !p.is_empty()) {
+            return Ok(PathBuf::from(dir).join("settings.json"));
+        }
         Ok(PathBuf::from(
             std::env::var_os("LOCALAPPDATA")
                 .ok_or_else(|| io::Error::other("Missing local app data"))?,
@@ -65,6 +99,8 @@ mod tests {
             floating: true,
             shortcut: 3,
             chime: false,
+            agent_icon: AgentIcon::Owl,
+            ..Default::default()
         };
         let data = serde_json::to_vec(&p).unwrap();
         assert_eq!(Settings::decode(&data), p);
@@ -74,7 +110,7 @@ mod tests {
                 .as_object()
                 .unwrap()
                 .len(),
-            3
+            4
         )
     }
 }
