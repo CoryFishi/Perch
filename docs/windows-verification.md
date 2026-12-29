@@ -112,7 +112,7 @@ The [fixture provider](../examples/fixture_provider.rs) answers a small set of s
 - Steered an active turn. Received a command request with four decisions, declined, rejected a stale response, answered the subsequent question and saw the completion. Queued more work, stopped the intended turn and rejected a repeated stop against the next turn.
 - Retrieved a proposed edit before approval and declined it. Tested the scope of session and project grants with synthetic requests. No remembered permission was granted to a real project.
 - Tested cold startup, reconnection, stale approvals and alerts for new approvals, questions, failures and completions. A replacement launch function started a disposable Nightly backend. The real user desktop stayed running. Reconnection produced no duplicate alerts.
-- Rendered seven [sample views](../README.md#screens-from-the-app) from the portable executable. Checked dimensions and nonempty pixel content and inspected the resulting images. Native UI input went only to the test child on an inactive Windows desktop.
+- Rendered seven [sample views](guide.md#screens-from-the-app) from the portable executable. Checked dimensions and nonempty pixel content and inspected the resulting images. Native UI input went only to the test child on an inactive Windows desktop.
 
 ## Boundaries
 
