@@ -762,6 +762,19 @@ impl App {
             Msg::Cancel => self.review.confirm = None,
             Msg::Answer(epoch) => self.respond(epoch, t3::Response::Answers(self.review.answers())),
             Msg::Copy(s) => task = iced::clipboard::write(s),
+            Msg::WrapCode => self.unwrapped = !self.unwrapped,
+            Msg::Link(link) => {
+                self.error.clear();
+                // The simulated app never leaves its own window.
+                if !self.demo {
+                    task = self.follow(link)
+                }
+            }
+            Msg::Linked(result) => {
+                if let Err(e) = result {
+                    self.error = e.into()
+                }
+            }
             Msg::Audio(s) => {
                 if let Some(e) = &s.error
                     && self.audio.error != s.error

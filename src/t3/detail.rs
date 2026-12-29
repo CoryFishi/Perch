@@ -1,4 +1,5 @@
-use super::{array, text};
+use super::{array, sidebar::ts, text};
+use crate::markdown::{self, Document};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -18,7 +19,26 @@ pub struct Detail {
 pub struct Chat {
     pub who: String,
     pub text: String,
+    pub body: Document,
     pub streaming: bool,
+    /// Milliseconds since the Unix epoch, or 0.
+    pub time: i64,
+    /// Seconds the turn took, on its last message.
+    pub worked: i64,
+}
+impl Chat {
+    pub fn new(who: &str, text: String) -> Self {
+        Self {
+            who: who.into(),
+            body: if who == "user" {
+                markdown::parse_prompt(&text)
+            } else {
+                markdown::parse(&text)
+            },
+            text,
+            ..Default::default()
+        }
+    }
 }
 // The bounded projection can omit a pending edit's patch. Its native
 // reference joins the approval to the corresponding file tool in this turn.
@@ -219,23 +239,43 @@ impl Detail {
         let messages = array(&raw["messages"]);
         let skip = messages.len().saturating_sub(70);
         d.has_more |= skip > 0;
-        d.messages = messages
+        let shown: Vec<_> = messages
             .iter()
             .skip(skip)
             .filter(|m| !text(&m["text"]).trim().is_empty())
+            .collect();
+        d.messages = shown
+            .iter()
             .map(|m| {
                 let original = text(&m["text"]);
-                let mut content = original.chars().take(24_000).collect::<String>();
-                if content.len() != original.len() {
-                    content.push_str("\n… Open T3 for the rest of this message.")
-                }
-                Chat {
-                    who: text(&m["role"]).into(),
-                    text: content,
+                let content = original.chars().take(24_000).collect::<String>();
+                let cut = content.len() != original.len();
+                let mut chat = Chat {
                     streaming: m["streaming"] == true,
+                    time: ts(&m["createdAt"]),
+                    ..Chat::new(text(&m["role"]), content)
+                };
+                if cut {
+                    let note = "… Open T3 for the rest of this message.";
+                    chat.text.push('\n');
+                    chat.text.push_str(note);
+                    // Added after parsing, since the cut can fall inside code.
+                    chat.body.append(&mut markdown::parse(note));
                 }
+                chat
             })
             .collect();
+        for run in array(&raw["runs"]) {
+            let (start, end) = (ts(&run["startedAt"]), ts(&run["completedAt"]));
+            if start > 0
+                && end > start
+                && let Some(last) = shown.iter().rposition(|m| {
+                    m["role"] == "assistant" && run["id"].is_string() && m["runId"] == run["id"]
+                })
+            {
+                d.messages[last].worked = (end - start) / 1000;
+            }
+        }
         d.queued = array(&raw["runs"])
             .iter()
             .filter(|run| run["status"] == "queued")
@@ -542,6 +582,28 @@ mod tests {
            "turnItems":[{"type":"approval_request","requestId":"x","prompt":"cargo test","options":[{"decision":"accept","label":"Allow once"},{"decision":"acceptForSession","label":"Allow session","scope":"session"}]}],
            "messages":[{"role":"user","text":"Test my changes"}]
         }})
+    }
+    #[test]
+    fn replies_show_when_they_ended_and_how_long_the_turn_took() {
+        let long = format!("```sh\n{}", "x".repeat(24_100));
+        let d = Detail::parse(&json!({"projection":{
+            "runs":[{"id":"r","startedAt":"2026-01-01T00:00:00Z","completedAt":"2026-01-01T00:00:45.900Z"},
+                {"id":"live","startedAt":"2026-01-01T00:01:00Z","completedAt":null}],
+            "messages":[
+                {"role":"user","runId":"r","text":"Go","createdAt":"2026-01-01T00:00:00Z"},
+                {"role":"assistant","runId":"r","text":"First"},
+                {"role":"assistant","runId":"r","text":" "},
+                {"role":"assistant","runId":"r","text":"Last","createdAt":"2026-01-01T00:00:40Z"},
+                {"role":"assistant","runId":"live","text":long}]
+        }}));
+        let worked: Vec<_> = d.messages.iter().map(|m| m.worked).collect();
+        assert_eq!(worked, [0, 0, 45, 0]);
+        assert_eq!(d.messages[2].time - d.messages[0].time, 40_000);
+        // The notice stays outside the code that was cut short.
+        assert!(matches!(
+            &d.messages[3].body[..],
+            [markdown::Block::Code(_), markdown::Block::Text(_)]
+        ));
     }
     #[test]
     fn t3_approval_preserves_hook_commands_and_full_access_reason() {

@@ -1,11 +1,8 @@
 //! Shell extensions can take seconds and may require a single-threaded apartment.
 //! Allow one launch at a time, with no idle launcher or queued extra launches.
+use crate::platform::shell;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
-use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
-};
-use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 use windows_sys::core::w;
 
 pub(super) enum Target {
@@ -38,7 +35,7 @@ impl Launcher {
         std::thread::Builder::new()
             .name("Perch shell".into())
             .spawn(move || {
-                let result = in_sta(action);
+                let result = shell::in_sta(action);
                 let _ = send.send(result);
             })
             .map_err(|_| "Couldn’t start the Windows launcher.")?;
@@ -67,37 +64,12 @@ impl Launcher {
     }
 }
 
-fn in_sta(action: impl FnOnce() -> LaunchResult) -> LaunchResult {
-    struct Sta;
-    impl Drop for Sta {
-        fn drop(&mut self) {
-            unsafe { CoUninitialize() };
-        }
-    }
-
-    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
-        .ok()
-        .map_err(|_| "Couldn’t initialize the Windows launcher.")?;
-    let _sta = Sta;
-    action()
-}
-
 fn execute(target: Target) -> LaunchResult {
     let (uri, error) = match target {
         Target::Spotify => (w!("spotify:"), "Couldn’t open Spotify."),
         Target::SoundSettings => (w!("ms-settings:sound"), "Couldn’t open Sound settings."),
     };
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            w!("open"),
-            uri,
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    ((result as isize) > 32).then_some(()).ok_or(error)
+    shell::execute(uri).then_some(()).ok_or(error)
 }
 
 #[cfg(test)]

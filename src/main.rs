@@ -97,6 +97,7 @@ fn main() -> iced::Result {
             text_color: iced::Color::WHITE,
         })
         .executor::<UiExecutor>()
+        .font(ui::ICONS)
         .default_font(Font::with_name("Segoe UI"))
         .window(options)
         .subscription(App::subscriptions)

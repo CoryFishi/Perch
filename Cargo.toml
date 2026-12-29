@@ -50,6 +50,7 @@ ureq = { version = "3", default-features = false, features = ["json"] }
 liquid-rust = "=0.2.6"
 wgpu = { version = "30.0.1", default-features = false, features = ["dx12", "wgsl"] }
 pollster = "1.0.1"
+pulldown-cmark = { version = "0.13.6", default-features = false }
 
 [dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_System_StationsAndDesktops"] }

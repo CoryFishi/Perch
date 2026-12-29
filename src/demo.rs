@@ -23,6 +23,29 @@ const DIFF: &str = "diff --git a/src/sync.rs b/src/sync.rs
          self.connect().await;
      }";
 
+const REPLY: &str = r#"[PR #48](https://github.com/example/orbit/pull/48) is ready for review, with every check green. [AB#1204](https://dev.azure.com/example/orbit/_workitems/edit/1204) is closed.
+
+- **Filters:** the `*ngIf` guard now covers empty queries. See [filters.ts](src/filters.ts:42).
+- **Leftover folder:** [orbit-tmp](C:/Projects/orbit-tmp) is no longer needed. Remove it in PowerShell.
+
+```powershell
+Remove-Item -Recurse "C:\Projects\orbit-tmp"  # safe to delete
+```"#;
+
+fn reply(now: i64) -> Vec<t3::Chat> {
+    vec![
+        t3::Chat {
+            time: now - 46_000,
+            ..t3::Chat::new("user", "Add filter tests and open a PR".into())
+        },
+        t3::Chat {
+            time: now,
+            worked: 45,
+            ..t3::Chat::new("assistant", REPLY.into())
+        },
+    ]
+}
+
 pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
     let now = chrono::Utc::now().timestamp_millis();
     let mut list = t3::Sidebar::default();
@@ -97,6 +120,7 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
         if i>=2 {d.requests.clear()}
         if i==0 {d.last_turn=1;d.files=vec!["src/sync.rs".into()]}
         if i==2 {d.activity="Running 12 keyboard navigation tests".into()}
+        if scene=="reply" && i==3 {d.messages=reply(now)}
         details.insert(id.clone(),d);
         list.threads.insert(id,Arc::new(row));
     }
@@ -286,12 +310,12 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
                 _ => app.project_filter = Some("Atlas".into()),
             }
         }
-        "review" | "question" | "chat" | "followup" | "effort" | "manage" | "diff" | "confirm"
-        | "edit" => {
+        "review" | "question" | "chat" | "reply" | "followup" | "effort" | "manage" | "diff"
+        | "confirm" | "edit" => {
             let id = match scene {
                 "question" => "1",
                 "chat" | "effort" | "manage" => "2",
-                "followup" => "3",
+                "followup" | "reply" => "3",
                 _ => "0",
             };
             let _ = app.update(Msg::Open(id.into()));
@@ -487,11 +511,7 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
                         id.clone(),
                         t3::Detail {
                             id: id.clone(),
-                            messages: vec![t3::Chat {
-                                who: "user".into(),
-                                text: req.text,
-                                ..Default::default()
-                            }],
+                            messages: vec![t3::Chat::new("user", req.text)],
                             ..Default::default()
                         },
                     );
@@ -511,11 +531,7 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
                         }
                     }
                     if let Some(d) = details.get_mut(&id) {
-                        d.messages.push(t3::Chat {
-                            who: "user".into(),
-                            text,
-                            ..Default::default()
-                        })
+                        d.messages.push(t3::Chat::new("user", text))
                     }
                     emit(Event::Complete(Outcome::Sent(id.clone(), None)));
                     id

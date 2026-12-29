@@ -21,6 +21,8 @@ use icons::icon;
 mod composer;
 mod controls;
 mod detail;
+mod markdown;
+pub use markdown::ICONS;
 mod models;
 mod sidebar;
 

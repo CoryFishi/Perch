@@ -1507,3 +1507,38 @@ fn unplugged_pin_is_kept_and_unpinning_clears_it() {
         assert_eq!(a.pinned(), a.monitors.first());
     }
 }
+
+#[test]
+fn chat_links_and_code_buttons_respond_to_clicks() {
+    use perch::markdown::Link;
+    let mut a = App::empty(Settings::default(), true);
+    let (tx, _rx) = iced::futures::channel::mpsc::unbounded();
+    crate::demo::setup(&mut a, "reply", tx);
+    let web = "https://a.example/page";
+    let text = format!("[link link link]({web})\n\n```sh\nls\n```");
+    let mut detail = (**a.detail.as_ref().unwrap()).clone();
+    detail.messages = vec![t3::Chat::new("assistant", text)];
+    a.detail = Some(Arc::new(detail));
+    let (width, _) = a.dimensions();
+    let mut seen = [false; 3];
+    for y in (156..300).step_by(8) {
+        for x in [70, width - 85, width - 53] {
+            for msg in click_messages(&a, x, y) {
+                match msg {
+                    Msg::Link(link) => {
+                        assert_eq!(link, Link::Web(web.into()));
+                        seen[0] = true
+                    }
+                    Msg::WrapCode => seen[1] = true,
+                    Msg::Copy(text) if text == "ls" => seen[2] = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!(seen, [true; 3], "link, wrap, copy");
+    act(&mut a, Msg::WrapCode);
+    assert!(a.unwrapped);
+    act(&mut a, Msg::Linked(Err("missing")));
+    assert_eq!(a.error, "missing");
+}

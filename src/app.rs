@@ -124,6 +124,9 @@ pub enum Msg {
     Feedback(u64, String),
     Dismiss(u64),
     Copy(String),
+    Link(perch::markdown::Link),
+    Linked(Result<(), &'static str>),
+    WrapCode,
     Audio(Arc<sound::Snapshot>),
     Sound(sound::Command),
     Floating(bool),
@@ -215,6 +218,8 @@ pub struct App {
     pub alert: Option<(String, String)>,
     pub audio: Arc<sound::Snapshot>,
     pub review: Review,
+    /// Long lines in code blocks scroll sideways.
+    pub unwrapped: bool,
     pub patch: Option<String>,
     pub patch_error: String,
     pub patch_page: usize,
@@ -534,6 +539,20 @@ impl App {
         self.waiting = true;
         self.progress = "Sending response…".into();
         self.dispatch(t3::Action::Reply(Box::new(request), response));
+    }
+    fn follow(&self, link: perch::markdown::Link) -> Task<Msg> {
+        let mut root = self.detail.as_ref().map_or("", |d| d.cwd.as_str());
+        if root.is_empty() {
+            root = self
+                .row()
+                .and_then(|t| self.list.project(&t.project))
+                .map_or("", |p| p.root.as_str());
+        }
+        let root = root.to_owned();
+        let (send, reply) = iced::futures::channel::oneshot::channel();
+        // Windows can take seconds to answer.
+        std::thread::spawn(move || send.send(perch::platform::shell::open(&link, &root)));
+        Task::perform(reply, |result| Msg::Linked(result.unwrap_or(Ok(()))))
     }
     fn request_patch(&mut self) {
         if !self.online || self.pending_patch.is_some() {

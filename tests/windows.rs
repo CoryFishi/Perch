@@ -706,6 +706,7 @@ fn native_rendered_panels() {
         ("persistent", 502, 428),
         ("followup", 502, 606),
         ("chat", 502, 606),
+        ("reply", 502, 606),
         ("selected", 502, 428),
         ("favorites", 678, 510),
         ("float-model", 976, 626),

@@ -52,6 +52,14 @@ fn patch_view(patch: &str, title: &str, index: usize) -> Column<'static, Msg> {
     column![controls, lines].width(Fill).spacing(5)
 }
 
+fn duration(seconds: i64) -> String {
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m {s}s"),
+        (h, m, _) => format!("{h}h {m}m"),
+    }
+}
+
 impl App {
     pub(super) fn thread(&self) -> El<'_> {
         if self.picker == Some(Picker::Model) {
@@ -178,7 +186,55 @@ impl App {
             .padding([14, 17])
             .into()
     }
-    fn chat(&self, d: &t3::Detail) -> El<'_> {
+    /// `ends` marks the last message of a turn.
+    fn message<'a>(&self, m: &'a t3::Chat, ends: bool) -> El<'a> {
+        let body = markdown::document(&m.body, self.unwrapped);
+        let copy = || {
+            btn(
+                container(icon("copy", 14, MUTED)).center(24),
+                Some(Msg::Copy(m.text.clone())),
+                TRANSPARENT,
+            )
+            .padding(0)
+        };
+        let mut footer = row![].align_y(Center).spacing(4);
+        if let Some(time) = chrono::DateTime::from_timestamp_millis(m.time).filter(|_| m.time > 0) {
+            let time = time.with_timezone(&chrono::Local).format("%-I:%M %p");
+            footer = footer.push(label(time.to_string(), 11, MUTED));
+        }
+        if m.who == "user" {
+            let bubble = fill(body, iced::color!(0x23202f), 12).padding([9, 13]);
+            return column![bubble, footer.push(copy())]
+                .align_x(iced::Right)
+                .width(Fill)
+                .padding(iced::Padding::ZERO.left(48))
+                .into();
+        }
+        let mut col = Column::new().width(Fill).spacing(6);
+        if m.worked > 0 {
+            col = col
+                .push(label(
+                    format!("Worked for {}", duration(m.worked)),
+                    12,
+                    MUTED,
+                ))
+                .push(rule())
+                .push(gap(2));
+        }
+        if m.who != "assistant" {
+            col = col.push(strong(&m.who, 12, SOFT));
+        }
+        if ends && !m.streaming {
+            col.push(body)
+                .push(row![copy(), footer].align_y(Center).spacing(2))
+                .into()
+        } else {
+            // Progress notes would fill the panel with buttons.
+            let corner = container(fill(copy(), PLATE, 8)).align_right(Fill);
+            iced::widget::hover(col.push(body), corner)
+        }
+    }
+    fn chat<'a>(&'a self, d: &'a t3::Detail) -> El<'a> {
         let mut chat = Column::new().width(Fill).spacing(12);
         if d.has_more {
             chat = chat.push(label(
@@ -187,42 +243,9 @@ impl App {
                 MUTED,
             ))
         }
-        for m in &d.messages {
-            let mine = m.who == "user";
-            let author = if mine {
-                "You"
-            } else if m.who == "assistant" {
-                "Agent"
-            } else {
-                &m.who
-            };
-            let col = if mine { LILAC } else { GREEN };
-            let meta = row![
-                dotted(col),
-                strong(author, 12, SOFT),
-                space(),
-                glyph("copy", MUTED, Some(Msg::Copy(m.text.clone())))
-            ]
-            .spacing(6)
-            .align_y(Center);
-            let body = column![
-                meta,
-                label(&m.text, 14, INK).line_height(text::LineHeight::Relative(1.46))
-            ]
-            .spacing(1);
-            chat = chat.push(
-                fill(
-                    body,
-                    if mine {
-                        iced::color!(0x23202f)
-                    } else {
-                        TRANSPARENT
-                    },
-                    10,
-                )
-                .padding([6, 11])
-                .width(Fill),
-            )
+        for (i, m) in d.messages.iter().enumerate() {
+            let next = d.messages.get(i + 1);
+            chat = chat.push(self.message(m, next.is_none_or(|n| n.who == "user")))
         }
         if d.messages.is_empty() && d.activity.is_empty() {
             chat = chat.push(label("No messages yet.", 13, SOFT))

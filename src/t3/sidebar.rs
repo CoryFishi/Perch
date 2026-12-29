@@ -23,7 +23,7 @@ pub fn text(v: &Value) -> &str {
 pub fn array(v: &Value) -> &[Value] {
     v.as_array().map(Vec::as_slice).unwrap_or_default()
 }
-fn ts(v: &Value) -> i64 {
+pub(super) fn ts(v: &Value) -> i64 {
     text(v)
         .parse::<DateTime<Utc>>()
         .map(|t| t.timestamp_millis())
