@@ -8,7 +8,10 @@ use iced::{
     },
 };
 use perch::{
-    platform::{sound::Command, window::HOTKEYS},
+    platform::{
+        sound::Command,
+        window::{HOTKEYS, Look},
+    },
     t3::{self, Delivery, Organize, Section},
 };
 mod agent;
@@ -87,23 +90,30 @@ fn style(bg: Color, radius: impl Into<iced::border::Radius>) -> container::Style
 /// Clear enough for the blur to show, dark enough to keep text readable. The
 /// tint is slate because a black one vanishes over dark windows. The edge
 /// stays faint because a bright one pixel line looks jagged on the curves.
-fn glass(tint: impl Into<Background>, radius: iced::border::Radius) -> container::Style {
+fn glass(tint: impl Into<Background>, edge: f32, radius: iced::border::Radius) -> container::Style {
     container::Style {
         background: Some(tint.into()),
         border: Border::default()
             .rounded(radius)
             .width(1)
-            .color(Color::from_rgba(1., 1., 1., 0.07)),
+            .color(Color::from_rgba(1., 1., 1., edge)),
         ..Default::default()
     }
 }
-const PANE: Color = Color::from_rgba8(30, 33, 43, 0.8);
+fn pane(look: Look, radius: iced::border::Radius) -> container::Style {
+    match look {
+        Look::Solid => style(PANEL, radius),
+        Look::Blur => glass(Color::from_rgba8(30, 33, 43, 0.8), 0.07, radius),
+        // Liquid glass darkens what is behind it and lights its own edge.
+        Look::Liquid => glass(Color::from_rgba8(18, 20, 28, 0.42), 0., radius),
+    }
+}
 /// Only for the bar. A gradient behind a whole panel makes every software
 /// rendered frame several times slower.
-fn sheen() -> iced::gradient::Linear {
+fn sheen(top: Color, bottom: Color) -> iced::gradient::Linear {
     iced::gradient::Linear::new(iced::Radians::PI)
-        .add_stop(0., Color::from_rgba8(70, 78, 97, 0.68))
-        .add_stop(1., Color::from_rgba8(28, 31, 41, 0.78))
+        .add_stop(0., top)
+        .add_stop(1., bottom)
 }
 fn fill<'a>(body: impl Into<El<'a>>, bg: Color, radius: u32) -> container::Container<'a, Msg> {
     container(body).style(move |_| style(bg, radius))
@@ -366,14 +376,26 @@ impl App {
         } else {
             PILL
         };
-        let clear = self.surface.glass;
+        let look = self.surface.look;
         container(r)
-            .style(move |_| {
-                if clear {
-                    glass(sheen(), radius)
-                } else {
-                    style(bg, radius)
-                }
+            .style(move |_| match look {
+                Look::Solid => style(bg, radius),
+                Look::Blur => glass(
+                    sheen(
+                        Color::from_rgba8(70, 78, 97, 0.68),
+                        Color::from_rgba8(28, 31, 41, 0.78),
+                    ),
+                    0.07,
+                    radius,
+                ),
+                Look::Liquid => glass(
+                    sheen(
+                        Color::from_rgba8(18, 20, 28, 0.10),
+                        Color::from_rgba8(18, 20, 28, 0.22),
+                    ),
+                    0.,
+                    radius,
+                ),
             })
             .padding([0, 11])
             .height(46)
@@ -424,7 +446,7 @@ impl App {
             row![
                 fill(
                     self.sidebar(),
-                    if self.surface.glass {
+                    if self.surface.look != Look::Solid {
                         TRANSPARENT
                     } else {
                         iced::color!(0x17181f)
@@ -484,16 +506,16 @@ impl App {
             (true, false) => 0.into(),
             _ => iced::border::bottom(EDGE_RADIUS),
         };
-        let clear = self.surface.glass;
+        let look = self.surface.look;
         let noticed = self.alert.is_some() || !self.audio_error.is_empty();
         base = base.push(
             container(panel)
-                .style(move |_| match (clear, expanded) {
-                    (true, true) => glass(PANE, radius),
-                    (true, false) if noticed => glass(PANE, radius),
-                    (true, false) => style(TRANSPARENT, 0),
-                    (_, false) if !noticed => style(TRANSPARENT, 0),
-                    _ => style(PANEL, radius),
+                .style(move |_| {
+                    if expanded || noticed {
+                        pane(look, radius)
+                    } else {
+                        style(TRANSPARENT, 0)
+                    }
                 })
                 .height(Fill)
                 .width(Fill)

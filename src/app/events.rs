@@ -782,9 +782,9 @@ impl App {
                 self.settings.floating = value;
                 self.save_settings()
             }
-            Msg::Glass => {
-                self.settings.glass = !self.settings.glass;
-                self.surface.set_glass(self.settings.glass);
+            Msg::Glass(look) => {
+                self.settings.set_look(look);
+                self.surface.set_glass(look);
                 self.save_settings()
             }
             Msg::Monitor(index) => {

@@ -1,4 +1,4 @@
-use perch::platform::window::HOTKEYS;
+use perch::platform::window::{HOTKEYS, Look};
 use serde::{Deserialize, Serialize};
 use std::{io, path::PathBuf};
 
@@ -44,6 +44,9 @@ pub struct Settings {
     #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub remote_models: std::collections::HashMap<String, perch::t3::ModelPreference>,
     pub glass: bool,
+    /// Only counts while glass is on. Apart so older copies can read the file.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub liquid: bool,
     /// Follows the mouse when empty.
     pub monitor: Option<Pin>,
 }
@@ -57,11 +60,23 @@ impl Default for Settings {
             last_model: None,
             remote_models: Default::default(),
             glass: true,
+            liquid: false,
             monitor: None,
         }
     }
 }
 impl Settings {
+    pub fn look(&self) -> Look {
+        match (self.glass, self.liquid) {
+            (false, _) => Look::Solid,
+            (true, false) => Look::Blur,
+            (true, true) => Look::Liquid,
+        }
+    }
+    pub fn set_look(&mut self, look: Look) {
+        self.glass = look != Look::Solid;
+        self.liquid = look == Look::Liquid;
+    }
     fn path() -> io::Result<PathBuf> {
         if let Some(dir) = std::env::var_os("PERCH_CONFIG_DIR").filter(|p| !p.is_empty()) {
             return Ok(PathBuf::from(dir).join("settings.json"));
@@ -122,6 +137,17 @@ mod tests {
         for (key, value) in old.as_object().unwrap() {
             assert_eq!(&saved[key], value, "{key}");
         }
+    }
+    #[test]
+    fn every_glass_choice_round_trips_and_older_files_keep_theirs() {
+        for look in [Look::Solid, Look::Blur, Look::Liquid] {
+            let mut p = Settings::default();
+            p.set_look(look);
+            let saved = Settings::decode(&serde_json::to_vec(&p).unwrap());
+            assert_eq!(saved.look(), look);
+        }
+        assert_eq!(Settings::decode(br#"{"glass":true}"#).look(), Look::Blur);
+        assert_eq!(Settings::decode(br#"{"glass":false}"#).look(), Look::Solid);
     }
     #[test]
     fn preferences_round_trip_without_conversation_content() {

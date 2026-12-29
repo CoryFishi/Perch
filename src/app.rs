@@ -127,7 +127,7 @@ pub enum Msg {
     Audio(Arc<sound::Snapshot>),
     Sound(sound::Command),
     Floating(bool),
-    Glass,
+    Glass(window::Look),
     /// Index in `App::monitors`, or follow the mouse.
     Monitor(Option<usize>),
     Chime,

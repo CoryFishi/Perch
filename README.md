@@ -71,7 +71,7 @@ Click the bot and then the gear. In [**Agent icon**](docs/screens/agents.png), c
 
 **Edge** opens a single panel flush with the top of the monitor. **Floating** leaves a small margin and shows a split view when the display is wide enough. Change the Scratch shortcut here if another program already uses it. The tray still works if the shortcut is off.
 
-**Glass** blurs whatever is behind the bar. Perch uses solid colors instead when you turn it off, or when **Transparency effects** is off in Windows Settings at launch.
+**Glass** changes what is behind the bar. **Blur** softens the windows underneath. **Liquid** bends and lights them like a piece of glass. It uses more memory and some graphics power, and it keeps Perch out of screenshots and screen shares because it has to capture the screen behind itself. That picture never leaves your PC and is not saved. If Liquid cannot run, Perch shows Blur. **Off** uses solid colors, and so does turning off **Transparency effects** in Windows Settings before launch.
 
 Perch moves one bar between screens and follows the mouse, no click needed. An open panel stays where it is until you close it. To keep the bar on one screen, choose it under **Monitor**. If that monitor is disconnected, the bar follows the mouse until it returns. Full-screen apps suppress the compact window and alert sounds. The shortcut can still summon Scratch. The temporary alert shows the thread that completed, failed or needs a decision. Click the alert to open it. Turn the sound off or try the soft cue in Settings.
 
@@ -99,7 +99,7 @@ The mic switch in Sound controls the default Windows input. An app with its own 
 
 ## Build and verify from source
 
-Use stable x64 Rust with the MSVC toolchain, Visual Studio C++ build tools and the Windows SDK. From the checkout in PowerShell, build the portable executable with the following commands.
+Use stable x64 Rust 1.99 or newer with the MSVC toolchain, Visual Studio C++ build tools and the Windows SDK. From the checkout in PowerShell, build the portable executable with the following commands.
 
 ```powershell
 cargo build --release --locked

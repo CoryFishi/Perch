@@ -2,7 +2,7 @@
 name = "perch"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.99"
 description = "An on-demand T3 Code and audio companion for Windows 11"
 publish = false
 
@@ -34,6 +34,10 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Variant", "Win32_Devices_FunctionDiscovery", "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem", "Win32_System_Threading", "Win32_System_WinRT",
     "System", "UI_Composition", "UI_Composition_Desktop", "Win32_System_WinRT_Composition",
+    "Graphics", "Graphics_Capture", "Graphics_DirectX", "Graphics_DirectX_Direct3D11",
+    "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
 ] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging",
@@ -43,6 +47,9 @@ windows-sys = { version = "0.61", features = [
 ] }
 tungstenite = "0.29"
 ureq = { version = "3", default-features = false, features = ["json"] }
+liquid-rust = "=0.2.6"
+wgpu = { version = "30.0.1", default-features = false, features = ["dx12", "wgsl"] }
+pollster = "1.0.1"
 
 [dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_JobObjects", "Win32_System_StationsAndDesktops"] }

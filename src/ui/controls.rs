@@ -239,6 +239,38 @@ impl App {
             .padding([7, 6])
             .width(Fill)
         };
+        let looks = [
+            (Look::Solid, "Off"),
+            (Look::Blur, "Blur"),
+            (Look::Liquid, "Liquid"),
+        ]
+        .map(|(look, name)| {
+            let (bg, fg) = if p.look() == look {
+                (TINT, LILAC)
+            } else {
+                (TRANSPARENT, SOFT)
+            };
+            chip(name, Msg::Glass(look), bg, fg)
+        });
+        let mut glass = column![
+            row![
+                icon("layers", 17, SOFT),
+                strong("Glass", 13, INK),
+                space(),
+                Row::with_children(looks).spacing(3)
+            ]
+            .spacing(9)
+            .align_y(Center)
+        ]
+        .padding([1, 6])
+        .spacing(4);
+        if p.look() == Look::Liquid {
+            glass = glass.push(label(
+                "Keeps Perch out of screenshots and screen shares",
+                12,
+                MUTED,
+            ))
+        }
         let mut body = column![
             subheading("Bar layout"),
             row![
@@ -247,7 +279,7 @@ impl App {
             ]
             .spacing(9),
             self.agent_setting(),
-            toggle("layers", "Glass", p.glass, Msg::Glass),
+            glass,
             btn(
                 row![
                     icon("pin", 18, SOFT),

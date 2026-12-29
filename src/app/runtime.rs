@@ -10,6 +10,7 @@ impl App {
         let settings = if demo {
             Settings {
                 floating: args.iter().any(|s| s == "--floating"),
+                liquid: args.iter().any(|s| s == "--liquid"),
                 ..Settings::default()
             }
         } else {
@@ -61,8 +62,10 @@ impl App {
         self.surface
             .attach(hwnd, self.settings.shortcut, !self.demo);
         // A saved demo image has no desktop behind it to blur.
-        self.surface
-            .set_glass(self.settings.glass && self.capture.is_none());
+        self.surface.set_glass(match self.capture {
+            None => self.settings.look(),
+            Some(_) => window::Look::Solid,
+        });
         let mut display = self.surface.display;
         let mut other_app = true;
         let watch = self.surface.watch();

@@ -1,5 +1,5 @@
 //! Windows placement, taskbar icon and the application hotkey.
-use super::glass::Glass;
+use super::{glass::Glass, liquid::Liquid};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Display {
     pub x: i32,
@@ -522,6 +522,10 @@ fn window_region(panes: &[Pane]) -> HRGN {
     }
 }
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
+/// Asks the UI thread to place the bar again.
+pub(super) fn reposition() {
+    DISPLAYS.store(true, Ordering::Release)
+}
 pub fn event() -> Option<Native> {
     match COMMAND.swap(0, Ordering::AcqRel) {
         1 => Some(Native::Scratch),
@@ -742,12 +746,22 @@ unsafe extern "system" fn events(
     }
 }
 
+/// What the bar's own colors sit on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Look {
+    #[default]
+    Solid,
+    Blur,
+    Liquid,
+}
 #[derive(Debug, Default)]
 pub struct Surface {
     watch: Watch,
-    /// Whether the interface should leave room for the blur.
-    pub glass: bool,
+    /// What is behind the bar right now. Liquid shows as Blur until it is ready.
+    pub look: Look,
+    chosen: Look,
     blur: Option<Glass>,
+    liquid: Option<Liquid>,
     pub display: Option<Display>,
     last: Option<Frame>,
     hidden: bool,
@@ -803,16 +817,55 @@ impl Surface {
             .pin
             .store(monitor.map_or(0, |m| m.handle), Ordering::Release)
     }
-    pub fn set_glass(&mut self, on: bool) {
-        self.glass = false;
+    pub fn set_glass(&mut self, look: Look) {
+        self.chosen = if transparency_enabled() {
+            look
+        } else {
+            Look::Solid
+        };
+        self.look = Look::Solid;
         self.last = None;
-        if on && transparency_enabled() {
-            if self.blur.is_none() {
-                self.blur = Glass::new().ok();
+        if self.chosen == Look::Liquid {
+            if self.liquid.is_none() {
+                self.liquid = Liquid::new().ok();
             }
-            self.glass = self.blur.is_some();
-        } else if let Some(blur) = &self.blur {
-            blur.hide()
+        } else {
+            self.drop_liquid();
+        }
+        if self.chosen != Look::Solid && self.blur.is_none() {
+            self.blur = Glass::new().ok();
+        }
+    }
+    /// Frees its graphics memory. One that is still starting would hold up this
+    /// thread, so it only hides and goes the next time the bar is placed.
+    fn drop_liquid(&mut self) {
+        if let Some(liquid) = &self.liquid {
+            liquid.hide();
+            if !liquid.starting() {
+                self.liquid = None;
+            }
+        }
+    }
+    fn back(&mut self, hwnd: HWND, f: Frame, panes: &[Pane]) {
+        self.look = Look::Solid;
+        if self.chosen == Look::Liquid {
+            match self.liquid.as_ref().map(|l| l.place(hwnd, f, panes)) {
+                Some(Ok(true)) => self.look = Look::Liquid,
+                Some(Err(_)) => self.drop_liquid(),
+                _ => {}
+            }
+        } else {
+            self.drop_liquid();
+        }
+        let Some(blur) = &self.blur else { return };
+        // The blur goes above liquid glass that has not drawn anything yet.
+        if self.chosen != Look::Solid
+            && self.look != Look::Liquid
+            && blur.place(hwnd, f, panes).is_ok()
+        {
+            self.look = Look::Blur;
+        } else {
+            blur.hide();
         }
     }
     /// Go to the pinned monitor or the mouse. An open panel stays on its own
@@ -879,6 +932,9 @@ impl Surface {
                     if let Some(blur) = &self.blur {
                         blur.hide()
                     }
+                    if let Some(liquid) = &self.liquid {
+                        liquid.hide()
+                    }
                     self.hidden = true
                 }
                 return;
@@ -895,13 +951,7 @@ impl Surface {
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
                 let panes = panes(d, f);
-                if self.glass
-                    && let Some(blur) = &self.blur
-                    && blur.place(hwnd, f, &panes).is_err()
-                {
-                    blur.hide();
-                    self.glass = false;
-                }
+                self.back(hwnd, f, &panes);
                 let shape = window_region(&panes);
                 if !shape.is_null() && SetWindowRgn(hwnd, shape, 1) == 0 {
                     DeleteObject(shape);
