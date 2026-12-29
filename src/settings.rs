@@ -25,6 +25,13 @@ impl AgentIcon {
     }
 }
 
+/// The name is kept so Settings can show which monitor is missing.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pin {
+    pub id: String,
+    pub name: String,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -36,6 +43,9 @@ pub struct Settings {
     pub last_model: Option<perch::t3::ModelPreference>,
     #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub remote_models: std::collections::HashMap<String, perch::t3::ModelPreference>,
+    pub glass: bool,
+    /// Follows the mouse when empty.
+    pub monitor: Option<Pin>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -46,6 +56,8 @@ impl Default for Settings {
             agent_icon: AgentIcon::default(),
             last_model: None,
             remote_models: Default::default(),
+            glass: true,
+            monitor: None,
         }
     }
 }
@@ -90,8 +102,26 @@ mod tests {
     fn unknown_settings_and_outdated_shortcut_are_safe() {
         let p = Settings::decode(br#"{"floating":true,"shortcut":123,"caption":"An old setting"}"#);
         assert_eq!(p.shortcut, 0);
-        assert!(p.floating && p.chime);
+        assert!(p.floating && p.chime && p.glass && p.monitor.is_none());
         assert_eq!(Settings::decode(b"corrupt"), Settings::default());
+    }
+    #[test]
+    fn choices_saved_before_glass_and_monitor_survive_the_next_save() {
+        let model = serde_json::json!({
+            "environment": "desk", "provider": "work", "model": "example",
+            "reasoning": { "id": "effort", "value": "high" },
+        });
+        let old = serde_json::json!({
+            "floating": true, "shortcut": 0, "chime": true, "agent_icon": "owl",
+            "last_model": model, "remote_models": { "desk": model },
+        });
+        let mut p = Settings::decode(&serde_json::to_vec(&old).unwrap());
+        assert!(p.glass && p.monitor.is_none());
+        p.glass = false;
+        let saved = serde_json::to_value(&p).unwrap();
+        for (key, value) in old.as_object().unwrap() {
+            assert_eq!(&saved[key], value, "{key}");
+        }
     }
     #[test]
     fn preferences_round_trip_without_conversation_content() {
@@ -100,6 +130,11 @@ mod tests {
             shortcut: 3,
             chime: false,
             agent_icon: AgentIcon::Owl,
+            glass: false,
+            monitor: Some(Pin {
+                id: "path".into(),
+                name: "Desk".into(),
+            }),
             ..Default::default()
         };
         let data = serde_json::to_vec(&p).unwrap();
@@ -110,7 +145,7 @@ mod tests {
                 .as_object()
                 .unwrap()
                 .len(),
-            4
+            6
         )
     }
 }

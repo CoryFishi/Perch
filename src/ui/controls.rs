@@ -158,6 +158,25 @@ impl App {
             }
             return container(opts).padding(16).width(Fill).height(Fill).into();
         }
+        if self.picker == Some(Picker::Monitor) {
+            let mut opts = column![option(
+                "Follow the mouse",
+                "Moves to whichever monitor you're using",
+                p.monitor.is_none(),
+                Msg::Monitor(None)
+            )]
+            .spacing(8);
+            for (i, m) in self.monitors.iter().enumerate() {
+                let chosen = p.monitor.as_ref().is_some_and(|pin| pin.id == m.id);
+                opts = opts.push(option(&m.name, &m.detail, chosen, Msg::Monitor(Some(i))))
+            }
+            let view = column![
+                header("Monitor", Msg::Picker(None), None),
+                scroll(opts, "monitors")
+            ]
+            .spacing(10);
+            return container(view).padding(16).width(Fill).height(Fill).into();
+        }
         let title = header(
             "Settings",
             Msg::Back,
@@ -196,6 +215,30 @@ impl App {
             .padding(12)
             .width(Fill)
         };
+        let monitor = p
+            .monitor
+            .as_ref()
+            .map_or("Follow the mouse", |pin| pin.name.as_str());
+        let toggle = |name: &str, title: &str, on: bool, msg: Msg| {
+            btn(
+                row![
+                    icon(name, 17, SOFT),
+                    strong(title, 13, INK),
+                    space(),
+                    strong(
+                        if on { "On" } else { "Off" },
+                        13,
+                        if on { GREEN } else { MUTED }
+                    )
+                ]
+                .spacing(9)
+                .align_y(Center),
+                Some(msg),
+                TRANSPARENT,
+            )
+            .padding([7, 6])
+            .width(Fill)
+        };
         let mut body = column![
             subheading("Bar layout"),
             row![
@@ -204,6 +247,22 @@ impl App {
             ]
             .spacing(9),
             self.agent_setting(),
+            toggle("layers", "Glass", p.glass, Msg::Glass),
+            btn(
+                row![
+                    icon("pin", 18, SOFT),
+                    strong("Monitor", 13, INK),
+                    space(),
+                    label(short(monitor, 28), 12, LILAC),
+                    icon("next", 15, MUTED)
+                ]
+                .spacing(9)
+                .align_y(Center),
+                Some(Msg::Picker(Some(Picker::Monitor))),
+                TRANSPARENT
+            )
+            .padding([7, 6])
+            .width(Fill),
             rule(),
             btn(
                 row![
@@ -232,24 +291,7 @@ impl App {
         if !self.demo && !self.surface.tray_ok {
             body = body.push(label("Windows could not add the tray icon.", 12, AMBER))
         }
-        let chime = btn(
-            row![
-                icon("bell", 17, SOFT),
-                strong("Soft alert sound", 13, INK),
-                space(),
-                strong(
-                    if p.chime { "On" } else { "Off" },
-                    13,
-                    if p.chime { GREEN } else { MUTED }
-                )
-            ]
-            .spacing(9)
-            .align_y(Center),
-            Some(Msg::Chime),
-            TRANSPARENT,
-        )
-        .padding([7, 6])
-        .width(Fill);
+        let chime = toggle("bell", "Soft alert sound", p.chime, Msg::Chime);
         body = body
             .push(
                 row![chime, chip("Test", Msg::Sound(Command::Chime), PLATE, SOFT)]
@@ -282,7 +324,15 @@ impl App {
             title,
             scroll(container(body).padding([0, 5]), "prefs"),
             row![
-                label("Follows your focused display", 12, MUTED),
+                label(
+                    match (&p.monitor, self.pinned()) {
+                        (None, _) => "Follows your mouse",
+                        (_, Some(_)) => "Pinned to one monitor",
+                        _ => "Pinned monitor is off. Following your mouse.",
+                    },
+                    12,
+                    MUTED
+                ),
                 space(),
                 chip("Quit Perch", Msg::Quit, PLATE, RED)
             ]

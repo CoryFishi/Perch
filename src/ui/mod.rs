@@ -42,6 +42,8 @@ const HEAVY: Font = Font {
     weight: iced::font::Weight::Semibold,
     ..Font::with_name("Segoe UI")
 };
+/// Matches the corners of `Display::place` along the screen edge.
+const EDGE_RADIUS: u32 = 20;
 const MONO: Font = Font::with_name("Cascadia Mono");
 
 fn label<'a>(s: impl Into<String>, size: u32, c: Color) -> Text<'a> {
@@ -75,12 +77,34 @@ fn code<'a>(s: impl Into<String>, c: Color) -> Text<'a> {
         .font(MONO)
         .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(19.)))
 }
-fn style(bg: Color, radius: u32) -> container::Style {
+fn style(bg: Color, radius: impl Into<iced::border::Radius>) -> container::Style {
     container::Style {
         background: Some(Background::Color(bg)),
         border: Border::default().rounded(radius),
         ..Default::default()
     }
+}
+/// Clear enough for the blur to show, dark enough to keep text readable. The
+/// bright edge catches the light like a pane of glass.
+fn glass(tint: impl Into<Background>, radius: iced::border::Radius) -> container::Style {
+    container::Style {
+        background: Some(tint.into()),
+        border: Border::default()
+            .rounded(radius)
+            .width(1)
+            .color(Color::from_rgba(1., 1., 1., 0.17)),
+        ..Default::default()
+    }
+}
+fn shade(a: f32) -> Color {
+    Color { a, ..PILL }
+}
+/// Only for the bar. A gradient behind a whole panel makes every software
+/// rendered frame several times slower.
+fn sheen() -> iced::gradient::Linear {
+    iced::gradient::Linear::new(iced::Radians::PI)
+        .add_stop(0., shade(0.62))
+        .add_stop(1., shade(0.76))
 }
 fn fill<'a>(body: impl Into<El<'a>>, bg: Color, radius: u32) -> container::Container<'a, Msg> {
     container(body).style(move |_| style(bg, radius))
@@ -273,7 +297,7 @@ impl App {
                 fill(icon("note", 17, GREEN), iced::color!(0x1b362f), 7).center(29),
                 container(column![
                     line(short(&track.title, 24), 12, INK).font(HEAVY),
-                    line(short(&track.artist, 26), 11, MUTED),
+                    line(short(&track.artist, 26), 11, SOFT),
                 ])
                 .clip(true)
                 .width(Fill)
@@ -331,21 +355,33 @@ impl App {
                     Msg::Close
                 }),
             ));
-        fill(
-            r,
-            if self.settings.floating {
-                iced::color!(0x191a21)
-            } else {
-                PILL
-            },
-            if self.settings.floating { 23 } else { 0 },
-        )
-        .padding([0, 11])
-        .height(46)
-        .width(Fill)
-        .align_y(Center)
-        .clip(true)
-        .into()
+        let radius = match (self.settings.floating, self.panel) {
+            (true, _) => 23.into(),
+            (_, Panel::Compact) if self.alert.is_none() && self.audio_error.is_empty() => {
+                iced::border::bottom(EDGE_RADIUS)
+            }
+            _ => 0.into(),
+        };
+        let bg = if self.settings.floating {
+            iced::color!(0x191a21)
+        } else {
+            PILL
+        };
+        let clear = self.surface.glass;
+        container(r)
+            .style(move |_| {
+                if clear {
+                    glass(sheen(), radius)
+                } else {
+                    style(bg, radius)
+                }
+            })
+            .padding([0, 11])
+            .height(46)
+            .width(Fill)
+            .align_y(Center)
+            .clip(true)
+            .into()
     }
 
     fn notice(&self, body: &str, alert: Option<&String>) -> El<'_> {
@@ -387,9 +423,17 @@ impl App {
         };
         if self.split() {
             row![
-                fill(self.sidebar(), iced::color!(0x17181f), 0)
-                    .height(Fill)
-                    .width(301),
+                fill(
+                    self.sidebar(),
+                    if self.surface.glass {
+                        TRANSPARENT
+                    } else {
+                        iced::color!(0x17181f)
+                    },
+                    0
+                )
+                .height(Fill)
+                .width(301),
                 fill(Space::new(), LINE, 0).width(1).height(Fill),
                 container(content).width(Fill).height(Fill)
             ]
@@ -436,15 +480,32 @@ impl App {
             }
             panel = panel.push(self.body()).height(Fill);
         }
+        let radius = match (floating, expanded) {
+            (true, true) => 18.into(),
+            (true, false) => 0.into(),
+            _ => iced::border::bottom(EDGE_RADIUS),
+        };
+        let clear = self.surface.glass;
+        let noticed = self.alert.is_some() || !self.audio_error.is_empty();
         base = base.push(
-            fill(panel, PANEL, if floating && expanded { 18 } else { 0 })
+            container(panel)
+                .style(move |_| match (clear, expanded) {
+                    (true, true) => glass(shade(0.77), radius),
+                    (true, false) if noticed => glass(shade(0.77), radius),
+                    (true, false) => style(TRANSPARENT, 0),
+                    (_, false) if !noticed => style(TRANSPARENT, 0),
+                    _ => style(PANEL, radius),
+                })
                 .height(Fill)
                 .width(Fill)
                 .clip(true),
         );
-        fill(base, if floating { PANEL } else { PILL }, 0)
-            .width(Fill)
-            .height(Fill)
-            .into()
+        // Saved images keep the solid surround that the window region removes.
+        let backdrop = match (self.capture.is_some(), floating) {
+            (false, _) => TRANSPARENT,
+            (_, true) => PANEL,
+            _ => PILL,
+        };
+        fill(base, backdrop, 0).width(Fill).height(Fill).into()
     }
 }

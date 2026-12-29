@@ -332,16 +332,9 @@ fn native_project_navigation() {
 }
 
 #[test]
-#[ignore = "opens two short-lived Windows bars with isolated state"]
-fn native_bar_controls() {
+#[ignore = "opens a short-lived demo bar on a separate desktop"]
+fn native_demo_controls() {
     let _lock = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    // SAFETY: reads only the two known top-level titles.
-    unsafe {
-        assert!(
-            FindWindowW(null_mut(), w!("Perch")).is_null(),
-            "Quit the active Perch instance before running"
-        );
-    }
     let desktop = Desktop::create();
     let mut sample = Running::start(&desktop, None, true);
     sample.click(29, 21);
@@ -367,14 +360,27 @@ fn native_bar_controls() {
     sample.click(28, 22);
     sample.size(502, 606);
     sample.click(472, 71);
-    sample.size(476, 474);
+    sample.size(476, 564);
     sample.click(331, 157);
     sample.wait_for_pill();
     sample.escape();
     sample.size(800, 626);
     sample.verify_shape();
     sample.exit();
+}
 
+#[test]
+#[ignore = "opens a short-lived Windows bar with isolated state"]
+fn native_bar_controls() {
+    let _lock = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: reads only the two known top-level titles.
+    unsafe {
+        assert!(
+            FindWindowW(null_mut(), w!("Perch")).is_null(),
+            "Quit the active Perch instance before running"
+        );
+    }
+    let desktop = Desktop::create();
     let available = shortcut_available();
     let mut offline = Running::start(&desktop, None, false);
     if available {
@@ -447,7 +453,7 @@ fn native_scratch_to_offline_provider() -> anyhow::Result<()> {
     ui.click(30, 21);
     ui.size(502, 606);
     ui.click(470, 74);
-    ui.size(476, 474);
+    ui.size(476, 564);
     for (y, expected) in [(236, "byte"), (301, "scout"), (366, "owl"), (171, "pip")] {
         ui.click(130, 223);
         ui.click(170, y);
@@ -677,7 +683,7 @@ fn native_rendered_panels() {
         ("bar", 462, 46),
         ("working", 462, 46),
         ("idle", 462, 46),
-        ("agents", 476, 474),
+        ("agents", 476, 564),
         ("scratch", 502, 428),
         ("list", 502, 606),
         ("activity", 502, 606),
@@ -708,7 +714,7 @@ fn native_rendered_panels() {
         ("float-edit", 800, 626),
         ("float-question", 800, 626),
         ("mixer", 486, 514),
-        ("settings", 476, 474),
+        ("settings", 476, 564),
     ] {
         let path = format!("target/test-perch-{scene}.png");
         let before = std::fs::metadata(&path).and_then(|m| m.modified()).ok();

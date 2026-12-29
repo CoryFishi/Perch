@@ -57,9 +57,15 @@ impl App {
             return iced::exit();
         }
         self.window = Some(id);
+        self.refresh_monitors();
         self.surface
             .attach(hwnd, self.settings.shortcut, !self.demo);
+        // A saved demo image has no desktop behind it to blur.
+        self.surface
+            .set_glass(self.settings.glass && self.capture.is_none());
         let mut display = self.surface.display;
+        let mut other_app = true;
+        let watch = self.surface.watch();
         let (tx, rx) = mpsc::unbounded();
         thread::Builder::new()
             .name("Perch monitor".into())
@@ -68,14 +74,15 @@ impl App {
                     if let Some(event) = window::event() {
                         let _ = tx.unbounded_send(Msg::Native(event));
                     }
-                    let next = window::foreground(hwnd);
+                    // Windows can briefly report no foreground window during
+                    // activation. Only collapse once another app has focus.
+                    let was = std::mem::replace(&mut other_app, window::other_foreground(hwnd));
+                    if other_app && !was {
+                        let _ = tx.unbounded_send(Msg::Blur);
+                    }
+                    let next = watch.display();
                     if next != display {
                         if let Some(d) = next {
-                            // Windows can briefly report no foreground window during
-                            // activation. Only collapse once another app has focus.
-                            if display.is_none() {
-                                let _ = tx.unbounded_send(Msg::Blur);
-                            }
                             let _ = tx.unbounded_send(Msg::Display(d));
                         }
                         display = next;

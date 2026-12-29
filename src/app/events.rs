@@ -319,7 +319,10 @@ impl App {
         }
     }
     fn native(&mut self, event: Native) -> Task<Msg> {
-        self.surface.follow(false);
+        if event == Native::Reposition {
+            self.refresh_monitors();
+        }
+        self.surface.follow(self.panel != Panel::Compact);
         match event {
             Native::Scratch => self.nav(Panel::Scratch),
             Native::Threads => self.nav(Panel::Threads),
@@ -353,7 +356,9 @@ impl App {
         match msg {
             Msg::Attached(id, handle) => task = self.attach(id, handle),
             Msg::Display(d) => {
-                if self.panel == Panel::Compact || !self.surface.focused() {
+                // An open panel stays put while the mouse visits another monitor.
+                let here = |s: window::Display| (s.x, s.y) == (d.x, d.y);
+                if self.panel == Panel::Compact || self.surface.display.is_none_or(here) {
                     self.surface.display = Some(d)
                 }
             }
@@ -775,6 +780,25 @@ impl App {
             }
             Msg::Floating(value) => {
                 self.settings.floating = value;
+                self.save_settings()
+            }
+            Msg::Glass => {
+                self.settings.glass = !self.settings.glass;
+                self.surface.set_glass(self.settings.glass);
+                self.save_settings()
+            }
+            Msg::Monitor(index) => {
+                self.settings.monitor =
+                    index
+                        .and_then(|i| self.monitors.get(i))
+                        .map(|m| crate::settings::Pin {
+                            id: m.id.clone(),
+                            name: m.name.clone(),
+                        });
+                self.picker = None;
+                self.refresh_monitors();
+                // Show the choice at once. Unpinning leaves the panel here.
+                self.surface.follow(self.settings.monitor.is_none());
                 self.save_settings()
             }
             Msg::Chime => {

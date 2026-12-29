@@ -69,9 +69,11 @@ In an [existing thread](docs/screens/followup.png), click the model name to set 
 
 Click the bot and then the gear. In [**Agent icon**](docs/screens/agents.png), choose Pip, Byte, Scout or Owl. Pip starts with a lilac [idle face](docs/screens/idle.png), uses green [chevrons while working](docs/screens/working.png) and shows an [amber exclamation mark](docs/screens/bar.png) when a request needs an answer. A new error also shows the attention face while its alert is visible. The icon dims when T3 is offline.
 
-**Edge** opens a single panel flush with the top of the focused monitor. **Floating** leaves a small margin and shows a split view when the display is wide enough. Change the Scratch shortcut here if another program already uses it. The tray still works if the shortcut is off.
+**Edge** opens a single panel flush with the top of the monitor. **Floating** leaves a small margin and shows a split view when the display is wide enough. Change the Scratch shortcut here if another program already uses it. The tray still works if the shortcut is off.
 
-Perch moves one bar between screens. It stays in place while you interact with it. Full-screen apps suppress the compact window and alert sounds. The shortcut can still summon Scratch. The temporary alert shows the thread that completed, failed or needs a decision. Click the alert to open it. Turn the sound off or try the soft cue in Settings.
+**Glass** blurs whatever is behind the bar. Perch uses solid colors instead when you turn it off, or when **Transparency effects** is off in Windows Settings at launch.
+
+Perch moves one bar between screens and follows the mouse, no click needed. An open panel stays where it is until you close it. To keep the bar on one screen, choose it under **Monitor**. If that monitor is disconnected, the bar follows the mouse until it returns. Full-screen apps suppress the compact window and alert sounds. The shortcut can still summon Scratch. The temporary alert shows the thread that completed, failed or needs a decision. Click the alert to open it. Turn the sound off or try the soft cue in Settings.
 
 ### Screens from the app
 
@@ -85,7 +87,7 @@ These examples use simulated projects, profiles, threads, music and devices. [Sc
 - **Auto** can approve actions without prompting you. To review protected actions yourself, choose **Ask first** in the model picker before starting the thread. **Full access** requires an explicit selection and displays a warning in the composer.
 - The app uses T3's own agent accounts and permissions. Real prompts run real work and can incur provider charges. If a send times out, check the thread in T3 before trying again.
 - Review cards use T3's permitted choices. Session and project approvals may affect future actions. Perch displays warnings and checks that the same request and proposed edit are still live before sending a decision. If T3 supplies paths without a patch, the card says so. Secret, sign-in and unsupported requests stay in T3.
-- Perch saves the layout, shortcut, alert sound, agent icon and model preferences in `%LOCALAPPDATA%\Perch\settings.json`. Each preference contains only the environment, profile and model identifiers plus an available reasoning option. Unsent text is held in memory and lost on exit. T3 stores work you submit. A copy button writes the selected message or diff to your Windows clipboard.
+- Perch saves the layout, glass, monitor, shortcut, alert sound, agent icon and model preferences in `%LOCALAPPDATA%\Perch\settings.json`. Each preference contains only the environment, profile and model identifiers plus an available reasoning option. Unsent text is held in memory and lost on exit. T3 stores work you submit. A copy button writes the selected message or diff to your Windows clipboard.
 
 ## Compatibility and recovery
 

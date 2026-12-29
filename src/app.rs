@@ -63,6 +63,7 @@ pub enum Picker {
     Output,
     Agent,
     Shortcut,
+    Monitor,
 }
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum ModelScope {
@@ -126,6 +127,9 @@ pub enum Msg {
     Audio(Arc<sound::Snapshot>),
     Sound(sound::Command),
     Floating(bool),
+    Glass,
+    /// Index in `App::monitors`, or follow the mouse.
+    Monitor(Option<usize>),
     Chime,
     AgentIcon(AgentIcon),
     Shortcut(usize),
@@ -183,6 +187,7 @@ impl Review {
 pub struct App {
     pub surface: Surface,
     pub settings: Settings,
+    pub monitors: Vec<window::Monitor>,
     pub demo: bool,
     pub panel: Panel,
     pub tab: Tab,
@@ -277,12 +282,21 @@ impl App {
                     46
                 },
             ),
-            Panel::Settings => (476, 474),
+            Panel::Settings => (476, 564),
             Panel::Mixer => (486, 514),
             Panel::Scratch if !self.split() => (502, if self.picker.is_some() { 510 } else { 428 }),
             _ if self.split() => (800, 626),
             _ => (502, 606),
         }
+    }
+    pub fn pinned(&self) -> Option<&window::Monitor> {
+        let pin = self.settings.monitor.as_ref()?;
+        self.monitors.iter().find(|m| m.id == pin.id)
+    }
+    fn refresh_monitors(&mut self) {
+        self.monitors = window::monitors();
+        let pinned = self.pinned().cloned();
+        self.surface.pin(pinned.as_ref());
     }
     fn place(&mut self, focus: bool) {
         let (w, h) = self.dimensions();
@@ -306,6 +320,7 @@ impl App {
                 _ => None,
             };
             self.review.confirm = None;
+            self.refresh_monitors();
         } else if panel != Panel::Settings {
             self.settings_from = None;
         }

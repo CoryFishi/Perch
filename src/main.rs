@@ -74,6 +74,7 @@ fn main() -> iced::Result {
         resizable: false,
         decorations: false,
         visible: false,
+        transparent: true,
         level: window::Level::AlwaysOnTop,
         exit_on_close_request: false,
         icon: window::icon::from_rgba(icon_rgba(), 32, 32).ok(),
@@ -87,6 +88,14 @@ fn main() -> iced::Result {
     iced::application(App::boot, App::update, App::view)
         .title(if demo { "Perch demo" } else { "Perch" })
         .theme(|_: &App| Theme::Dark)
+        .style(|app, _| iced::theme::Style {
+            background_color: if app.capture.is_some() {
+                iced::Color::BLACK
+            } else {
+                iced::Color::TRANSPARENT
+            },
+            text_color: iced::Color::WHITE,
+        })
         .executor::<UiExecutor>()
         .default_font(Font::with_name("Segoe UI"))
         .window(options)

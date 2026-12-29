@@ -1,4 +1,5 @@
 //! Windows placement, taskbar icon and the application hotkey.
+use super::glass::Glass;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Display {
     pub x: i32,
@@ -42,16 +43,23 @@ impl Display {
 }
 use std::{
     ptr::{null, null_mut},
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    },
 };
 use windows_sys::{
     Win32::{
+        Devices::Display::*,
         Foundation::{
             CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT,
             RECT, WPARAM,
         },
-        Graphics::Gdi::*,
-        System::Threading::CreateMutexW,
+        Graphics::{Dwm::*, Gdi::*},
+        System::{
+            Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+            Threading::CreateMutexW,
+        },
         UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
     core::w,
@@ -64,61 +72,292 @@ pub fn has_foreground() -> bool {
     unsafe { !GetForegroundWindow().is_null() }
 }
 
-/// Re-evaluate only the foreground monitor. A borderless screen-sized client is
-/// full screen; maximized apps with title bars and the desktop are excluded.
-pub fn foreground(own: usize) -> Option<Display> {
-    // SAFETY: the queried handles are borrowed; all destinations are local Win32 buffers.
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() || hwnd as usize == own {
-            return None;
+pub fn other_foreground(own: usize) -> bool {
+    // SAFETY: querying a borrowed window doesn't transfer ownership.
+    let hwnd = unsafe { GetForegroundWindow() };
+    !hwnd.is_null() && hwnd as usize != own
+}
+
+/// Finds the display the bar belongs on. The observer thread owns a copy, so
+/// the pinned monitor is shared with the UI thread.
+#[derive(Clone, Debug, Default)]
+pub struct Watch {
+    own: usize,
+    pin: Arc<AtomicUsize>,
+}
+impl Watch {
+    /// The pinned monitor, or the one under the mouse. The pointer is
+    /// unreadable on a locked or inactive desktop, so the active app decides.
+    pub fn display(&self) -> Option<Display> {
+        // SAFETY: monitor handles are plain identifiers. A stale one makes
+        // GetMonitorInfo fail, which falls through to the next choice.
+        unsafe {
+            let pinned = self.pin.load(Ordering::Acquire) as HMONITOR;
+            if !pinned.is_null()
+                && let Some(d) = on_monitor(pinned, self.own)
+            {
+                return Some(d);
+            }
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt) != 0 {
+                return on_monitor(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), self.own);
+            }
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_null() || hwnd as usize == self.own {
+                return None;
+            }
+            on_monitor(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), self.own)
         }
-        for_window(hwnd)
     }
 }
 
-fn for_window(hwnd: HWND) -> Option<Display> {
-    // SAFETY: called with a borrowed foreground window or local test window.
-    // The API calls return failure if the window has since been destroyed.
+fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFOEXW> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: cbSize tells Windows that the extended local struct is available.
+    (unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast()) } != 0).then_some(info)
+}
+
+fn on_monitor(monitor: HMONITOR, own: usize) -> Option<Display> {
+    let r = monitor_info(monitor)?.monitorInfo.rcMonitor;
+    let (mut dx, mut dy) = (96, 96);
+    // SAFETY: both outputs are local. A removed monitor returns an error.
+    if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) } < 0 {
+        dx = 96
+    }
+    Some(Display {
+        x: r.left,
+        y: r.top,
+        width: r.right - r.left,
+        height: r.bottom - r.top,
+        dpi: dx,
+        fullscreen: covered(monitor, r, own),
+    })
+}
+
+/// A borderless screen-sized client is full screen. Maximized apps with title
+/// bars and the desktop are excluded.
+fn fills(hwnd: HWND, r: RECT) -> bool {
+    // SAFETY: called with a borrowed window. The API calls return failure if
+    // the window has since been destroyed.
     unsafe {
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(monitor, &mut info) == 0 {
-            return None;
-        }
-        let r = info.rcMonitor;
-        let mut dx = 96;
-        let mut dy = 96;
-        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) < 0 {
-            dx = 96
-        }
         let mut class = [0u16; 96];
         let n = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
         let class = String::from_utf16_lossy(&class[..n]);
         let mut offset = POINT::default();
         let mut client = RECT::default();
-        let full = !matches!(
+        !matches!(
             class.as_str(),
             "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-        ) && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION == 0
+        ) && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_CAPTION != WS_CAPTION
             && GetClientRect(hwnd, &mut client) != 0
             && ClientToScreen(hwnd, &mut offset) != 0
             && offset.x <= r.left
             && offset.y <= r.top
             && offset.x + client.right >= r.right
-            && offset.y + client.bottom >= r.bottom;
-        Some(Display {
-            x: r.left,
-            y: r.top,
-            width: r.right - r.left,
-            height: r.bottom - r.top,
-            dpi: dx,
-            fullscreen: full,
-        })
+            && offset.y + client.bottom >= r.bottom
     }
+}
+
+/// Whether the app in front on this monitor is full screen. It may not be the
+/// active app, because the mouse or a pin can put the bar on another monitor.
+fn covered(monitor: HMONITOR, area: RECT, own: usize) -> bool {
+    struct Search {
+        monitor: HMONITOR,
+        area: RECT,
+        own: usize,
+        full: bool,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> i32 {
+        // SAFETY: data is the exclusive pointer passed to the synchronous
+        // EnumWindows below. Every query accepts a window that has closed.
+        unsafe {
+            let search = &mut *(data as *mut Search);
+            if hwnd as usize == search.own
+                || IsWindowVisible(hwnd) == 0
+                || IsIconic(hwnd) != 0
+                || MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) != search.monitor
+            {
+                return 1;
+            }
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) != 0 {
+                return 1;
+            }
+            // Suspended Store apps stay "visible" while the compositor hides them.
+            let mut cloaked = 0u32;
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            );
+            if cloaked != 0 {
+                return 1;
+            }
+            search.full = fills(hwnd, search.area);
+            // A small always-on-top window can float over a full-screen video.
+            i32::from(!search.full && ex & WS_EX_TOPMOST != 0)
+        }
+    }
+    let mut search = Search {
+        monitor,
+        area,
+        own,
+        full: false,
+    };
+    // SAFETY: the callback only runs during this call, while search is alive.
+    unsafe {
+        let active = GetForegroundWindow();
+        if !active.is_null()
+            && active as usize != own
+            && MonitorFromWindow(active, MONITOR_DEFAULTTONULL) == monitor
+            && fills(active, area)
+        {
+            return true;
+        }
+        EnumWindows(Some(visit), &raw mut search as LPARAM);
+    }
+    search.full
+}
+
+/// A connected monitor. The id is its device path, which survives restarts.
+/// Names such as DISPLAY2 can move to another screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Monitor {
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+    handle: usize,
+}
+
+fn wide(s: &[u16]) -> String {
+    String::from_utf16_lossy(&s[..s.iter().position(|c| *c == 0).unwrap_or(s.len())])
+}
+
+/// GDI name, device path and friendly name of each active output.
+fn outputs() -> Vec<(String, String, String)> {
+    // SAFETY: the arrays have the sizes Windows reported, and each request
+    // struct carries its own size and type in the header.
+    unsafe {
+        let (mut paths, mut modes) = (0, 0);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths, &mut modes) != 0 {
+            return vec![];
+        }
+        let mut path = vec![DISPLAYCONFIG_PATH_INFO::default(); paths as usize];
+        let mut mode = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut paths,
+            path.as_mut_ptr(),
+            &mut modes,
+            mode.as_mut_ptr(),
+            null_mut(),
+        ) != 0
+        {
+            return vec![];
+        }
+        path.truncate(paths as usize);
+        path.iter()
+            .filter_map(|p| {
+                let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+                source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                source.header.size = size_of_val(&source) as u32;
+                source.header.adapterId = p.sourceInfo.adapterId;
+                source.header.id = p.sourceInfo.id;
+                let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+                target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+                target.header.size = size_of_val(&target) as u32;
+                target.header.adapterId = p.targetInfo.adapterId;
+                target.header.id = p.targetInfo.id;
+                (DisplayConfigGetDeviceInfo((&raw mut source).cast()) == 0
+                    && DisplayConfigGetDeviceInfo((&raw mut target).cast()) == 0)
+                    .then(|| {
+                        (
+                            wide(&source.viewGdiDeviceName),
+                            wide(&target.monitorDevicePath),
+                            wide(&target.monitorFriendlyDeviceName),
+                        )
+                    })
+            })
+            .collect()
+    }
+}
+
+/// Where a monitor sits, so two of the same model can be told apart.
+fn position(r: RECT) -> &'static str {
+    match (r.left, r.top) {
+        (0, 0) => "Main display",
+        _ if r.right <= 0 => "Left of main",
+        (x, _) if x >= primary().width => "Right of main",
+        (_, y) if y < 0 => "Above main",
+        _ => "Below main",
+    }
+}
+
+pub fn monitors() -> Vec<Monitor> {
+    unsafe extern "system" fn visit(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> i32 {
+        // SAFETY: out is the exclusive Vec passed to the synchronous call below.
+        unsafe { (*(out as *mut Vec<HMONITOR>)).push(m) }
+        1
+    }
+    let mut handles: Vec<HMONITOR> = Vec::new();
+    // SAFETY: the callback only runs during this call, while handles is alive.
+    unsafe {
+        EnumDisplayMonitors(null_mut(), null(), Some(visit), &raw mut handles as LPARAM);
+    }
+    let outputs = outputs();
+    let mut list: Vec<_> = handles
+        .into_iter()
+        .filter_map(|handle| {
+            let info = monitor_info(handle)?;
+            let r = info.monitorInfo.rcMonitor;
+            let gdi = wide(&info.szDevice);
+            let known = outputs.iter().find(|(source, ..)| *source == gdi);
+            let id = known.map_or("", |k| &k.1);
+            let name = known.map_or("", |k| &k.2);
+            Some((
+                (r.left, r.top),
+                Monitor {
+                    id: if id.is_empty() { &gdi } else { id }.into(),
+                    name: if name.is_empty() {
+                        gdi.trim_start_matches(r"\\.\")
+                    } else {
+                        name
+                    }
+                    .into(),
+                    detail: format!(
+                        "{}  ·  {} × {}",
+                        position(r),
+                        r.right - r.left,
+                        r.bottom - r.top
+                    ),
+                    handle: handle as usize,
+                },
+            ))
+        })
+        .collect();
+    list.sort_by_key(|(at, _)| *at);
+    list.into_iter().map(|(_, m)| m).collect()
+}
+
+/// The Transparency effects switch in Windows Settings.
+fn transparency_enabled() -> bool {
+    let mut value = 1u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: writes at most one local DWORD. A missing value keeps the default.
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut value).cast(),
+            &mut size,
+        );
+    }
+    value != 0
 }
 
 pub fn primary() -> Display {
@@ -167,6 +406,8 @@ fn remember_previous(prior: HWND, own: HWND) {
 }
 
 static COMMAND: AtomicU32 = AtomicU32::new(0);
+// Separate from COMMAND so a menu choice cannot displace a monitor change.
+static DISPLAYS: AtomicBool = AtomicBool::new(false);
 static REVEAL: AtomicU32 = AtomicU32::new(0);
 /// One production bar per interactive session. Demo windows are independent.
 pub struct Instance(HANDLE);
@@ -206,49 +447,78 @@ pub const STRIP_WIDTH: u32 = 462;
 pub const STRIP_HEIGHT: u32 = 46;
 pub const FLOAT_GAP: u32 = 8;
 
-fn window_region(display: Display, frame: Frame) -> HRGN {
+/// A rounded shape inside the window, in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Pane {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub radius: i32,
+}
+
+/// The pill and its panel when floating, or one sheet from the screen edge.
+fn panes(display: Display, frame: Frame) -> Vec<Pane> {
     let px = |n: u32| (n as f32 * display.dpi.max(96) as f32 / 96.).round() as i32;
-    let expanded = !frame.edge && frame.height > px(100);
-    let top = if expanded {
-        px(STRIP_HEIGHT + FLOAT_GAP)
-    } else {
-        0
+    let whole = Pane {
+        x: 0,
+        y: 0,
+        width: frame.width,
+        height: frame.height,
+        radius: frame.radius,
     };
-    let radius = if frame.edge {
-        frame.radius
-    } else if expanded {
-        px(18)
-    } else {
-        px(23)
-    };
+    if frame.edge {
+        // The top corners sit above the window, which leaves a square top.
+        return vec![Pane {
+            y: -frame.radius,
+            height: frame.height + frame.radius,
+            ..whole
+        }];
+    }
+    if frame.height <= px(100) {
+        return vec![Pane {
+            radius: px(23).min(frame.height / 2),
+            ..whole
+        }];
+    }
+    let top = px(STRIP_HEIGHT + FLOAT_GAP);
+    let width = px(STRIP_WIDTH).min(frame.width);
+    vec![
+        Pane {
+            x: (frame.width - width) / 2,
+            width,
+            height: px(STRIP_HEIGHT),
+            radius: px(23),
+            ..whole
+        },
+        Pane {
+            y: top,
+            height: frame.height - top,
+            radius: px(18),
+            ..whole
+        },
+    ]
+}
+
+/// Keeps clicks beside the bar on the desktop. Regions have hard edges, so the
+/// corners are a little loose and the smooth painted edge stays inside them.
+fn window_region(panes: &[Pane]) -> HRGN {
     // SAFETY: only freshly allocated GDI regions are combined. The result is
     // owned by the caller and every temporary GDI handle is released here.
     unsafe {
-        let body = CreateRoundRectRgn(
-            0,
-            top,
-            frame.width + 1,
-            frame.height + 1,
-            2 * radius,
-            2 * radius,
-        );
-        if body.is_null() {
-            return body;
+        let all = CreateRectRgn(0, 0, 0, 0);
+        if all.is_null() {
+            return all;
         }
-        let extra = if frame.edge {
-            CreateRectRgn(0, 0, frame.width, frame.radius + 1)
-        } else if expanded {
-            let x = (frame.width - px(STRIP_WIDTH)).max(0) / 2;
-            let h = px(STRIP_HEIGHT);
-            CreateRoundRectRgn(x, 0, frame.width - x + 1, h + 1, h, h)
-        } else {
-            null_mut()
-        };
-        if !extra.is_null() {
-            CombineRgn(body, body, extra, RGN_OR);
-            DeleteObject(extra);
+        for p in panes {
+            let d = 2 * (p.radius - 2).max(0);
+            let part = CreateRoundRectRgn(p.x, p.y, p.x + p.width + 1, p.y + p.height + 1, d, d);
+            if !part.is_null() {
+                CombineRgn(all, all, part, RGN_OR);
+                DeleteObject(part);
+            }
         }
-        body
+        all
     }
 }
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
@@ -260,8 +530,9 @@ pub fn event() -> Option<Native> {
         4 => Some(Native::Settings),
         5 => Some(Native::Toggle),
         6 => Some(Native::Quit),
-        7 => Some(Native::Reposition),
-        _ => None,
+        _ => DISPLAYS
+            .swap(false, Ordering::AcqRel)
+            .then_some(Native::Reposition),
     }
 }
 
@@ -396,6 +667,35 @@ unsafe extern "system" fn test_pointer(
     unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }
 
+// Winit hides the title bar by extending the client area. A window with a
+// custom region also loses its composited frame, so on activation the default
+// procedure paints the classic title bar straight over the bar.
+unsafe extern "system" fn frameless(
+    hwnd: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    // Sent by the theme service to draw a caption or frame outside WM_NCPAINT.
+    const WM_NCUAHDRAWCAPTION: u32 = 0xae;
+    const WM_NCUAHDRAWFRAME: u32 = 0xaf;
+    // SAFETY: forwards window arguments to the next procedure.
+    unsafe {
+        match msg {
+            WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => 0,
+            // Winit still needs the activation. -1 asks for no frame repaint.
+            WM_NCACTIVATE => DefSubclassProc(hwnd, msg, w, -1),
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, Some(frameless), HOOK + 2);
+                DefSubclassProc(hwnd, msg, w, l)
+            }
+            _ => DefSubclassProc(hwnd, msg, w, l),
+        }
+    }
+}
+
 unsafe extern "system" fn events(
     hwnd: HWND,
     msg: u32,
@@ -423,11 +723,7 @@ unsafe extern "system" fn events(
                 COMMAND.store(1, Ordering::Release);
                 return 0;
             }
-            WM_DISPLAYCHANGE => {
-                COMMAND
-                    .compare_exchange(0, 7, Ordering::AcqRel, Ordering::Acquire)
-                    .ok();
-            }
+            WM_DISPLAYCHANGE => DISPLAYS.store(true, Ordering::Release),
             WM_NCDESTROY => {
                 tray(hwnd, false);
                 UnregisterHotKey(hwnd, KEY);
@@ -448,7 +744,10 @@ unsafe extern "system" fn events(
 
 #[derive(Debug, Default)]
 pub struct Surface {
-    hwnd: usize,
+    watch: Watch,
+    /// Whether the interface should leave room for the blur.
+    pub glass: bool,
+    blur: Option<Glass>,
     pub display: Option<Display>,
     last: Option<Frame>,
     hidden: bool,
@@ -458,15 +757,15 @@ pub struct Surface {
 
 impl Surface {
     pub fn raw(&self) -> usize {
-        self.hwnd
+        self.watch.own
     }
     pub fn attach(&mut self, handle: usize, key: usize, integration: bool) {
         if handle == 0 {
             return;
         }
-        self.hwnd = handle;
+        self.watch.own = handle;
         self.hidden = true;
-        self.display = foreground(handle).or_else(|| Some(primary()));
+        self.display = self.watch.display().or_else(|| Some(primary()));
         let hwnd = handle as HWND;
         // SAFETY: called on the UI thread immediately after opening the Iced window.
         unsafe {
@@ -476,6 +775,7 @@ impl Surface {
                 GWL_EXSTYLE,
                 ((ex | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW) as i32,
             );
+            SetWindowSubclass(hwnd, Some(frameless), HOOK + 2, 0);
             TASKBAR.store(
                 RegisterWindowMessageW(w!("TaskbarCreated")),
                 Ordering::Relaxed,
@@ -490,21 +790,49 @@ impl Surface {
         }
     }
     pub fn hotkey(&mut self, choice: usize) {
-        if self.hwnd != 0 {
-            self.key_ok = set_key(self.hwnd as HWND, choice)
+        if self.watch.own != 0 {
+            self.key_ok = set_key(self.watch.own as HWND, choice)
         }
     }
-    pub fn follow(&mut self, hold: bool) -> bool {
-        if hold {
-            return false;
+    pub fn watch(&self) -> Watch {
+        self.watch.clone()
+    }
+    /// Pins the bar to a connected monitor. Anything else follows the mouse.
+    pub fn pin(&mut self, monitor: Option<&Monitor>) {
+        self.watch
+            .pin
+            .store(monitor.map_or(0, |m| m.handle), Ordering::Release)
+    }
+    pub fn set_glass(&mut self, on: bool) {
+        self.glass = false;
+        self.last = None;
+        if on && transparency_enabled() {
+            if self.blur.is_none() {
+                self.blur = Glass::new().ok();
+            }
+            self.glass = self.blur.is_some();
+        } else if let Some(blur) = &self.blur {
+            blur.hide()
         }
-        if let Some(d) = foreground(self.hwnd)
-            && self.display != Some(d)
-        {
-            self.display = Some(d);
-            return true;
+    }
+    /// Go to the pinned monitor or the mouse. An open panel stays on its own
+    /// monitor and only picks up a new size or scale.
+    pub fn follow(&mut self, stay: bool) {
+        let next = match self.display {
+            Some(d) if stay => {
+                let center = POINT {
+                    x: d.x + d.width / 2,
+                    y: d.y + d.height / 2,
+                };
+                // SAFETY: the nearest monitor is a plain identifier.
+                let monitor = unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) };
+                on_monitor(monitor, self.watch.own)
+            }
+            _ => self.watch.display(),
+        };
+        if next.is_some() {
+            self.display = next
         }
-        false
     }
     pub fn invalidate(&mut self) {
         self.last = None
@@ -534,13 +862,13 @@ impl Surface {
     }
     pub fn focused(&self) -> bool {
         // SAFETY: retrieving the foreground handle does not transfer ownership.
-        unsafe { self.hwnd != 0 && GetForegroundWindow() as usize == self.hwnd }
+        unsafe { self.watch.own != 0 && GetForegroundWindow() as usize == self.watch.own }
     }
     pub fn place(&mut self, w: u32, h: u32, float: bool, hide: bool, focus: bool) {
-        if self.hwnd == 0 {
+        if self.watch.own == 0 {
             return;
         }
-        let hwnd = self.hwnd as HWND;
+        let hwnd = self.watch.own as HWND;
         let Some(d) = self.display else { return };
         // SAFETY: hwnd is valid until the Iced close event. SetWindowRgn takes ownership
         // of a successful region. Temporary pieces and failed transfers are released here.
@@ -548,6 +876,9 @@ impl Surface {
             if hide {
                 if !self.hidden {
                     ShowWindow(hwnd, SW_HIDE);
+                    if let Some(blur) = &self.blur {
+                        blur.hide()
+                    }
                     self.hidden = true
                 }
                 return;
@@ -563,7 +894,15 @@ impl Surface {
                     f.height,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
-                let shape = window_region(d, f);
+                let panes = panes(d, f);
+                if self.glass
+                    && let Some(blur) = &self.blur
+                    && blur.place(hwnd, f, &panes).is_err()
+                {
+                    blur.hide();
+                    self.glass = false;
+                }
+                let shape = window_region(&panes);
                 if !shape.is_null() && SetWindowRgn(hwnd, shape, 1) == 0 {
                     DeleteObject(shape);
                 }
@@ -586,6 +925,34 @@ impl Surface {
 mod tests {
     use super::*;
     #[test]
+    fn pinned_monitor_wins_and_a_missing_one_follows_the_mouse() {
+        let list = monitors();
+        let mut surface = Surface::default();
+        for m in &list {
+            assert!(!m.id.is_empty() && !m.name.is_empty());
+            let r = monitor_info(m.handle as HMONITOR).unwrap().monitorInfo;
+            surface.pin(Some(m));
+            // Another thread sees a pin made after it took its copy.
+            surface.follow(false);
+            let d = surface.display.unwrap();
+            assert_eq!((d.x, d.y), (r.rcMonitor.left, r.rcMonitor.top));
+            let watch = surface.watch();
+            surface.pin(None);
+            let unpinned = watch.display();
+            assert_eq!(unpinned.is_some(), surface.watch().display().is_some());
+            // An open panel keeps its monitor wherever the mouse is.
+            surface.follow(true);
+            assert_eq!(surface.display.map(|s| (s.x, s.y)), Some((d.x, d.y)));
+        }
+        let mut ids: Vec<_> = list.iter().map(|m| &m.id).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), list.len());
+        surface.watch.pin.store(usize::MAX >> 8, Ordering::Release);
+        surface.pin(None);
+        surface.follow(false);
+    }
+    #[test]
     fn floating_expansion_does_not_block_the_desktop_beside_the_pill() {
         let display = Display {
             width: 1920,
@@ -595,7 +962,7 @@ mod tests {
         };
         for floating in [false, true] {
             let f = display.place(800, 626, floating);
-            let shape = window_region(display, f);
+            let shape = window_region(&panes(display, f));
             assert!(!shape.is_null());
             // SAFETY: a test-owned GDI region valid through DeleteObject.
             unsafe {
@@ -656,6 +1023,15 @@ mod tests {
             assert!(!host.is_null() && !bar.is_null());
             SetLayeredWindowAttributes(bar, 0, 0, LWA_ALPHA);
             SetLayeredWindowAttributes(host, 0, 0, LWA_ALPHA);
+            // Test windows are tool windows, which never count as the app in front.
+            let shown = |hwnd| {
+                let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let r = monitor_info(monitor).unwrap().monitorInfo.rcMonitor;
+                Display {
+                    fullscreen: fills(hwnd, r),
+                    ..on_monitor(monitor, 0).unwrap()
+                }
+            };
             let mut surface = Surface::default();
             surface.attach(bar as usize, 0, false);
             assert!(!monitors.is_empty());
@@ -670,7 +1046,7 @@ mod tests {
                     h / 2,
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
-                let d = for_window(host).unwrap();
+                let d = shown(host);
                 assert_eq!((d.x, d.y, d.width, d.height), (area.left, area.top, w, h));
                 assert!(!d.fullscreen);
                 surface.display = Some(d);
@@ -690,7 +1066,7 @@ mod tests {
                     h,
                     SWP_NOACTIVATE | SWP_NOZORDER,
                 );
-                let full = for_window(host).unwrap();
+                let full = shown(host);
                 assert!(full.fullscreen);
                 surface.display = Some(full);
                 surface.place(STRIP_WIDTH, STRIP_HEIGHT, false, true, false);

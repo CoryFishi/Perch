@@ -1470,3 +1470,40 @@ fn approved_link_while_browsing_loads_projects_without_a_second_refresh() {
     assert!(app.remote_ready("away").is_some());
     assert_eq!(app.panel, Panel::Threads);
 }
+#[test]
+fn compact_bar_changes_monitor_while_an_open_panel_stays() {
+    let mut a = test_app();
+    let at = |x, fullscreen| window::Display {
+        x,
+        width: 1920,
+        height: 1080,
+        dpi: 96,
+        fullscreen,
+        ..Default::default()
+    };
+    act(&mut a, Msg::Display(at(0, false)));
+    act(&mut a, Msg::Display(at(1920, false)));
+    assert_eq!(a.surface.display, Some(at(1920, false)));
+    a.panel = Panel::Mixer;
+    act(&mut a, Msg::Display(at(0, false)));
+    assert_eq!(a.surface.display, Some(at(1920, false)));
+    act(&mut a, Msg::Display(at(1920, true)));
+    assert_eq!(a.surface.display, Some(at(1920, true)));
+}
+#[test]
+fn unplugged_pin_is_kept_and_unpinning_clears_it() {
+    let mut a = test_app();
+    a.settings.monitor = Some(crate::settings::Pin {
+        id: "unplugged".into(),
+        name: "Desk".into(),
+    });
+    act(&mut a, Msg::Native(Native::Reposition));
+    assert!(a.pinned().is_none());
+    assert!(a.settings.monitor.is_some());
+    act(&mut a, Msg::Monitor(None));
+    assert!(a.settings.monitor.is_none());
+    if !a.monitors.is_empty() {
+        act(&mut a, Msg::Monitor(Some(0)));
+        assert_eq!(a.pinned(), a.monitors.first());
+    }
+}
