@@ -27,6 +27,7 @@ pub enum Event {
     /// Whether dictation can work, found while the user is already speaking.
     VoiceReady(Result<(), String>),
     Transcript(u64, Result<String, String>),
+    Interpretation(u64, Result<String, String>),
 }
 fn launches(a: &Action) -> bool {
     matches!(a, Action::Open(_) | Action::Start(_) | Action::Message(..))
@@ -290,6 +291,10 @@ fn speech(local: Option<transport::Local>, base: &Path, tx: &Sender<Event>, job:
                 let text = local.and_then(|l| voice::transcribe(&l, &base, &pcm));
                 Event::Transcript(id, text.map_err(failed))
             }
+            Action::Interpret(id, heard) => {
+                let answer = local.and_then(|l| voice::interpret(&l, &heard));
+                Event::Interpretation(id, answer.map_err(failed))
+            }
             _ => Event::VoiceReady(local.and_then(|l| voice::prepare(&l)).map_err(failed)),
         });
     });
@@ -355,7 +360,9 @@ pub(super) fn run(
             }
             continue;
         }
-        if let Some(job @ (Action::PrepareVoice | Action::Transcribe(..))) = action {
+        if let Some(job @ (Action::PrepareVoice | Action::Transcribe(..) | Action::Interpret(..))) =
+            action
+        {
             speech(session.as_ref().map(|s| s.link.local()), &base, &tx, job);
             continue;
         }
@@ -620,6 +627,10 @@ mod tests {
         assert!(!launches(&Action::RefreshProjects));
         assert!(!launches(&Action::RefreshModels));
         assert!(!launches(&Action::RefreshEnvironments));
+        assert!(!launches(&Action::Interpret(
+            1,
+            "Any jobs in flight?".into()
+        )));
         assert!(!launches(&Action::Manage(
             "abc".into(),
             Organize::Stop("run".into())

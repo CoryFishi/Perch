@@ -132,6 +132,7 @@ pub enum Action {
     RefreshEnvironments,
     PrepareVoice,
     Transcribe(u64, std::sync::Arc<Vec<u8>>),
+    Interpret(u64, String),
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {

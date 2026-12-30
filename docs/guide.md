@@ -78,21 +78,29 @@ Turn on **Voice** in Settings, then hold **Ctrl + Alt + V**, speak and let go. P
 | “Volume 40”, “Turn it down”, “Turn Spotify up” | Changes the volume. |
 | “Mute my mic”, “Switch to my headphones” | Mutes the microphone or changes where sound plays. |
 | “Show my threads”, “Open settings”, “Close” | Opens or closes a panel. |
-| “What can I say?” | Gives a few examples. |
+| “What can I do?”, “What can I say?”, “Help” | Gives a few examples. |
 
 “It” means the last thread you talked about or opened. Titles, projects and outputs match when speech recognition gets a letter or two wrong. If two fit equally well, Perch names both and does nothing.
 
-Nothing is sent until you say “send” or “send it”. “Yes” and “go ahead” don’t send. If the draft changed after Perch read it back, Perch doesn’t send it. After five minutes, Perch reads the draft again first. A reply to a working thread is queued. A new thread uses the model and permissions Perch reads back. Voice never starts one in **Full access**. Choose that with a click.
+Say “send” or “send it” to send a draft. “Yes” and “go ahead” don’t send. If the draft changed after Perch read it back, Perch doesn’t send it. After five minutes, Perch reads the draft again first. A reply to a working thread is queued. A new thread uses the model and permissions Perch reads back. Voice never starts one in **Full access**. Choose that with a click.
 
 Permissions always need a click. Voice can mark an answer to a question, but only **Send answers** sends it. If you mute your microphone, unmute it in **Sound** before you talk to Perch again.
 
-The microphone is open only while you hold the key. T3 turns the recording into text with the speech model you chose for dictation, so T3 must be running. Perch matches the words itself. No agent is involved until you send a reply.
+The microphone is open only while you hold the key. T3 turns the recording into text with the speech model you chose for dictation, so T3 must be running. Perch tries to match the words on your PC first. If you hear “I heard…” followed by the wrong words, check the microphone, language and custom words in **T3 → Settings → Voice**.
 
 Under **Reads with** in Settings, [choose who reads](screens/voices.png). Windows voices work straight away. The six natural voices sound less robotic. Choosing one downloads 137 MB from GitHub and the Python package site, once, into `%LOCALAPPDATA%\Perch\voices`. They then run on your PC and nothing you hear is sent anywhere. If one can’t start, Perch uses the default Windows voice. To remove them, quit Perch and delete that folder.
 
 **Reading speed** goes from **Slow** to **Faster**. Under **Read aloud**, **Short** reads the start of a reply and waits for “keep going”. **Off** shows the answers without speaking.
 
 Spotify pauses while you hold the key and until Perch finishes its answer, then plays again. Music that was already paused stays paused, and “pause the music” keeps it that way. Turn this off with **Pause Spotify for voice** in Settings.
+
+### Help with missed questions
+
+With **Voice** on, you can turn on [**Retry unclear commands with AI**](screens/voice-assist.png) in Settings. It’s off by default. If Perch misses a short command like “Anybody looking for my input?”, it can ask [T3’s cleanup model](https://t3.codes/docs/text-generation) to match the words to a question. Choose a model in **T3 → Settings → Voice → Cleanup model** or use T3’s default text generation model. You can leave transcript cleanup off for regular dictation.
+
+The model gets the missed transcript and a fixed list of questions. Perch leaves out the audio, dictionary, drafts and thread contents. The transcript itself can contain personal information. Depending on your T3 setup, it may leave your PC and incur provider charges. Dictation in the text box, commands Perch recognized and speech while a voice draft awaits confirmation skip this step.
+
+The model can identify requests for examples, agent status, the current song, volume, microphone status or sound output. Perch looks up the answer on your PC. The model can’t send, approve, edit drafts or change audio. Hold the shortcut again or dismiss the line to ignore a pending answer. Perch remembers up to 16 matched phrases in memory so repeats are faster. Turning off the option or Voice clears them.
 
 ## Reasoning and permissions
 
@@ -143,4 +151,4 @@ Perch targets the local Windows installation of T3 Code Nightly. It reads the lo
 
 The sidebar shows threads and projects from the connected local profile. The environment picker also shows saved machines. Their cached projects and recent thread titles can be incomplete or out of date. Open the machine in T3 and refresh the picker to update them. Perch sends remote launches through the local T3 server, which manages the links and credentials. A failed remote launch never reroutes the prompt to this PC. If the result is uncertain, check T3 for the thread before clicking **Allow retry** and the arrow. Private filters, transient drag positions, unsent desktop drafts and each client's collapsed groups may differ. Perch shows recent text and activity. Open T3 for older history, attachments and special tools.
 
-The mic switch in Sound controls the default Windows input. An app with its own mute or a different input can behave differently. Perch records only while the composer shows the level meter. The recording stays in memory, goes only to T3 on this PC and is discarded once it becomes text. Output selection targets the console and multimedia defaults and preserves the communications role. Some apps pin their own devices. If switching fails, use **Windows Sound**. The mixer lists Windows audio sessions on the chosen output, grouped by executable when possible. Spotify requires a desktop media session. A browser playing music is left alone. Songs, covers and positions come from Windows and are not saved. Spotify can turn off controls, such as skipping during an ad, and Perch grays them out. Playlists, search, the queue and liked songs stay in Spotify.
+The mic switch in Sound controls the default Windows input. An app with its own mute or a different input can behave differently. Perch records only while you hold the voice shortcut or the composer shows the level meter. The recording stays in memory, goes only to T3 on this PC and is discarded once it becomes text. Output selection targets the console and multimedia defaults and preserves the communications role. Some apps pin their own devices. If switching fails, use **Windows Sound**. The mixer lists Windows audio sessions on the chosen output, grouped by executable when possible. Spotify requires a desktop media session. A browser playing music is left alone. Songs, covers and positions come from Windows and are not saved. Spotify can turn off controls, such as skipping during an ad, and Perch grays them out. Playlists, search, the queue and liked songs stay in Spotify.

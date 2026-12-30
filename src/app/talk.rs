@@ -6,9 +6,9 @@ use perch::{
         mic::{self, Recording, Update},
         speech::{self, Speaker, download},
     },
-    spoken::{self, Place, Request},
+    spoken::{self, Place, Request, assist},
 };
-use std::time::Instant;
+use std::{collections::VecDeque, time::Instant};
 
 mod audio;
 mod compose;
@@ -20,8 +20,9 @@ const PART: usize = 900;
 /// The first few sentences.
 const START: usize = 250;
 const CLICK: &str = "Permissions need a click, so I can't do that one.";
-const HELP: &str = "Ask what needs you, or what it's asking. Say read it, or reply and your \
-message, then send it. Say new thread and what it should do. Say skip, volume thirty, or mute.";
+const HELP: &str = "Try “What needs me?”, “Read it”, “Open settings” or “Skip this song”. \
+Say “Reply” and your message, or “New thread” and what it should do. \
+After I read it back, say “Send it” or “Cancel”.";
 
 #[derive(Default)]
 pub enum Stage {
@@ -33,6 +34,7 @@ pub enum Stage {
         finishing: bool,
     },
     Thinking,
+    Checking(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,6 +58,8 @@ pub struct Talk {
     readings: u64,
     /// Spotify was asked to wait.
     hushing: bool,
+    /// Recent matches, never the answers. Thread and audio state can change.
+    matches: VecDeque<(String, Request)>,
     said: String,
     rest: String,
     /// Read this from the thread once it arrives.
@@ -99,7 +103,10 @@ impl App {
 
     pub(super) fn talk_start(&mut self) -> Task<Msg> {
         self.talk_hush();
-        if self.talking() {
+        if matches!(self.talk.stage, Stage::Checking(_)) {
+            // A fresh recording takes precedence over a slow model.
+            self.talk.stage = Stage::Idle;
+        } else if self.talking() {
             return Task::none();
         }
         if !self.voice.idle() {
@@ -164,6 +171,13 @@ impl App {
         self.talk.line.clear();
     }
 
+    pub(super) fn stop_assistance(&mut self) {
+        self.talk.matches.clear();
+        if !self.settings.talk || matches!(self.talk.stage, Stage::Checking(_)) {
+            self.talk_dismiss()
+        }
+    }
+
     pub(super) fn talk_heard(&mut self, id: u64, update: Update) -> Task<Msg> {
         if id != self.talk.id || !self.listening() {
             return Task::none();
@@ -212,9 +226,63 @@ impl App {
         self.talk.stage = Stage::Idle;
         Some(match result {
             Ok(text) if text.trim().is_empty() => self.show("I didn't hear any words."),
-            Ok(text) => self.obey(text),
+            Ok(text) => self.talk_command(text),
             Err(reason) => self.show(reason),
         })
+    }
+
+    fn talk_command(&mut self, heard: &str) -> Task<Msg> {
+        let request = spoken::parse(heard);
+        if request == Request::Unknown
+            && self.settings.talk
+            && self.settings.voice_assist
+            && self.talk.draft.is_none()
+            && self.online
+            && self.t3.is_some()
+            && assist::eligible(heard)
+        {
+            let phrase = heard.trim_end_matches(['?', '.', '!']);
+            if let Some((_, matched)) = self.talk.matches.iter().find(|(saved, _)| {
+                saved
+                    .trim_end_matches(['?', '.', '!'])
+                    .eq_ignore_ascii_case(phrase)
+            }) {
+                return self.obey(matched.clone(), heard);
+            }
+            self.dispatch(t3::Action::Interpret(self.talk.id, heard.into()));
+            if self.online {
+                self.talk.stage = Stage::Checking(heard.into());
+                self.talk.line = format!("Checking with T3… {heard}");
+                return Task::none();
+            }
+        }
+        self.obey(request, heard)
+    }
+
+    pub(super) fn talk_interpretation(
+        &mut self,
+        id: u64,
+        answer: Result<String, String>,
+    ) -> Task<Msg> {
+        if id != self.talk.id {
+            return Task::none();
+        }
+        let Stage::Checking(heard) = &mut self.talk.stage else {
+            return Task::none();
+        };
+        let heard = std::mem::take(heard);
+        self.talk.stage = Stage::Idle;
+        let Ok(answer) = answer else {
+            return self.say(&format!("T3 couldn't check “{heard}”. Try saying “Help”."));
+        };
+        let request = assist::interpret(&answer);
+        if request != Request::Unknown {
+            self.talk
+                .matches
+                .push_front((heard.clone(), request.clone()));
+            self.talk.matches.truncate(16);
+        }
+        self.obey(request, &heard)
     }
 
     fn show(&mut self, line: &str) -> Task<Msg> {
@@ -392,8 +460,7 @@ impl App {
             .map_or_else(|| "that thread".into(), |t| t.title.clone())
     }
 
-    fn obey(&mut self, heard: &str) -> Task<Msg> {
-        let request = spoken::parse(heard);
+    fn obey(&mut self, request: Request, heard: &str) -> Task<Msg> {
         match request {
             Request::Waiting | Request::Running | Request::Finished | Request::Failed => {
                 self.summary(&request)
@@ -451,10 +518,7 @@ impl App {
             Request::Output(name) => self.talk_output(&name),
             Request::Help => self.say(HELP),
             Request::Permission => self.say(CLICK),
-            Request::Unknown => {
-                let line = format!("I heard: {heard} I don't know how to do that yet.");
-                self.say(&line)
-            }
+            Request::Unknown => self.say(&format!("I heard “{heard}”. Say “Help” for examples.")),
         }
     }
 

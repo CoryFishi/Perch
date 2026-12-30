@@ -422,6 +422,23 @@ impl App {
         if p.talk && !self.demo && !self.surface.talk_ok {
             body = body.push(label("Another app is using the voice shortcut.", 12, AMBER))
         }
+        if p.talk {
+            body = body
+                .push(toggle(
+                    "cloud",
+                    "Retry unclear commands with AI",
+                    p.voice_assist,
+                    Msg::VoiceAssist,
+                ))
+                .push(
+                    container(label(
+                        "Sends missed phrases to T3’s model. Charges may apply.",
+                        12,
+                        MUTED,
+                    ))
+                    .padding([0, 6]),
+                );
+        }
         body = body.push(
             btn(
                 row![

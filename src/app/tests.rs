@@ -1915,6 +1915,149 @@ fn messages(rx: &std::sync::mpsc::Receiver<t3::Action>) -> Vec<(String, t3::Deli
 }
 
 #[test]
+fn voice_and_model_assistance_have_separate_switches() {
+    let mut a = test_app();
+    act(&mut a, Msg::Native(Native::Settings));
+    click_app(&mut a, 420, 438);
+    assert!(a.settings.talk && !a.settings.voice_assist);
+    click_app(&mut a, 420, 505);
+    assert!(a.settings.talk && a.settings.voice_assist);
+    click_app(&mut a, 420, 505);
+    assert!(a.settings.talk && !a.settings.voice_assist);
+}
+
+fn voice_checks(rx: &std::sync::mpsc::Receiver<t3::Action>) -> Vec<(u64, String)> {
+    rx.try_iter()
+        .filter_map(|action| match action {
+            t3::Action::Interpret(id, heard) => Some((id, heard)),
+            t3::Action::Message(..) | t3::Action::Start(_) | t3::Action::Reply(..) => {
+                panic!("A question sent work to T3")
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn voice_checks_only_short_unmatched_commands_after_opt_in() {
+    let (mut a, rx) = voice_app();
+    act(&mut a, Msg::TalkKey);
+    let question = "Anybody looking for my input?";
+    say(&mut a, question);
+    assert!(a.talk.line.contains(question));
+    assert!(voice_checks(&rx).is_empty());
+
+    act(&mut a, Msg::VoiceAssist);
+    for heard in ["What can I do?", "Yes, can I do?"] {
+        say(&mut a, heard);
+        assert!(a.talk.line.contains("What needs me?"));
+    }
+    for heard in [
+        "What needs me?",
+        "Approve it",
+        "Don't open that",
+        "No, send it.",
+        "Yes.",
+    ] {
+        say(&mut a, heard);
+    }
+    assert!(voice_checks(&rx).is_empty());
+
+    say(&mut a, question);
+    assert!(a.talking() && a.voice_blocked().is_some());
+    let requests = voice_checks(&rx);
+    assert_eq!(requests.len(), 1);
+    let (id, heard) = &requests[0];
+    assert_eq!(heard, question);
+    let answer = Msg::T3(t3::Event::Interpretation(
+        *id,
+        Ok("Which agents need my input?".into()),
+    ));
+    act(&mut a, answer);
+    assert!(!a.talking());
+    assert!(a.talk.line.contains("Review needs a permission"));
+    assert!(voice_checks(&rx).is_empty());
+
+    // Only the meaning is remembered. The request is gone on the second ask.
+    Arc::make_mut(&mut a.list).threads.remove("b");
+    say(&mut a, "anybody looking for my input.");
+    assert_eq!(a.talk.line, "Nothing needs you right now.");
+    assert!(voice_checks(&rx).is_empty());
+    act(&mut a, Msg::VoiceAssist);
+    act(&mut a, Msg::VoiceAssist);
+    say(&mut a, question);
+    assert_eq!(voice_checks(&rx).len(), 1);
+    act(&mut a, Msg::TalkDismiss);
+
+    // Neither a voice draft nor speech meant for the editor is a question.
+    say(&mut a, "Reply to the clean up thread: keep the original.");
+    say(&mut a, "Would you do that now?");
+    assert_eq!(a.editor.text().trim(), "keep the original.");
+    say(&mut a, "Cancel.");
+    assert!(voice_checks(&rx).is_empty());
+    act(&mut a, Msg::Dictate);
+    act(&mut a, Msg::FinishDictation);
+    let id = rx
+        .try_iter()
+        .find_map(|action| match action {
+            t3::Action::Transcribe(id, _) => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    act(
+        &mut a,
+        Msg::T3(t3::Event::Transcript(id, Ok(question.into()))),
+    );
+    assert_eq!(a.editor.text().trim(), question);
+    assert!(voice_checks(&rx).is_empty());
+}
+
+#[test]
+fn a_model_cannot_issue_commands_or_take_over_a_later_recording() {
+    let (mut a, rx) = voice_app();
+    act(&mut a, Msg::TalkKey);
+    act(&mut a, Msg::VoiceAssist);
+    let ask = |a: &mut App| {
+        say(a, "Any jobs in flight?");
+        voice_checks(&rx)[0].0
+    };
+    let result = |id, text: &str| Msg::T3(t3::Event::Interpretation(id, Ok(text.into())));
+    for text in [
+        "Send it",
+        "New thread: do it",
+        "Unmute",
+        "Open settings",
+        "UNKNOWN",
+    ] {
+        let id = ask(&mut a);
+        act(&mut a, result(id, text));
+        assert!(!a.talking());
+        assert!(a.talk.line.contains("Any jobs in flight?"));
+        assert_eq!(a.panel, Panel::Threads);
+        assert!(voice_checks(&rx).is_empty());
+    }
+    let id = ask(&mut a);
+    act(
+        &mut a,
+        Msg::T3(t3::Event::Interpretation(id, Err("provider detail".into()))),
+    );
+    assert!(!a.talking() && a.talk.line.contains("couldn't check"));
+    assert!(!a.talk.line.contains("provider detail"));
+
+    let old = ask(&mut a);
+    let new = ask(&mut a);
+    act(&mut a, result(old, "Which agents failed?"));
+    assert!(a.talking());
+    act(&mut a, Msg::TalkDismiss);
+    act(&mut a, result(new, "Which agents failed?"));
+    assert!(a.talk.line.is_empty());
+    let id = ask(&mut a);
+    act(&mut a, Msg::VoiceAssist);
+    act(&mut a, result(id, "Which agents failed?"));
+    assert!(!a.talking() && a.talk.line.is_empty());
+}
+
+#[test]
 fn a_spoken_reply_is_sent_only_after_send() {
     let (mut a, rx) = voice_app();
     say(&mut a, "Open the clean up thread.");

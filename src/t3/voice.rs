@@ -1,6 +1,7 @@
-//! Dictation through the speech model T3 runs on this PC. The audio only goes
-//! to T3's loopback address.
+//! Audio only goes to T3's local speech model. The optional second pass uses
+//! T3's transcript cleanup model, which can be hosted elsewhere.
 use super::{array, text, transport::Local};
+use crate::spoken::assist;
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
@@ -88,9 +89,50 @@ pub(super) fn transcribe(local: &Local, base: &Path, pcm: &[u8]) -> Result<Strin
     Ok(text(&reply["text"]).trim().to_owned())
 }
 
+fn question(heard: &str) -> Value {
+    json!({
+        "transcript": heard,
+        "options": {
+            "speechCustomWords": [],
+            "speechPostProcessingPrompt": {
+                "mode": "custom",
+                "customInstructions": assist::instructions(),
+            }
+        },
+        "draft": {"text": "", "selection": {"start": 0, "end": 0}},
+    })
+}
+
+pub(super) fn interpret(local: &Local, heard: &str) -> Result<String> {
+    let (code, reply) = local.post_json(
+        "/api/voice/post-process",
+        &question(heard),
+        Duration::from_secs(10),
+    )?;
+    ensure!(code == 200, "T3's cleanup model is unavailable ({code}).");
+    Ok(text(&reply["text"]).to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_cleanup_only_supplies_the_transcript_and_fixed_instructions() {
+        let mut body = question("Watts still running?");
+        assert_eq!(body["options"]["speechCustomWords"], json!([]));
+        assert_eq!(
+            body["options"]["speechPostProcessingPrompt"]["mode"],
+            "custom"
+        );
+        assert_eq!(
+            body["draft"],
+            json!({"text":"","selection":{"start":0,"end":0}})
+        );
+        assert_eq!(body["transcript"], "Watts still running?");
+        body["transcript"] = json!("Anything in flight?");
+        assert_eq!(body, question("Anything in flight?"));
+    }
 
     #[test]
     fn speech_requests_carry_the_options_then_the_samples() {

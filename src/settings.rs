@@ -111,6 +111,9 @@ pub struct Settings {
     /// Hold Ctrl + Alt + V to speak. Off until asked for.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub talk: bool,
+    /// Ask T3's cleanup model about short, unrecognized voice commands.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub voice_assist: bool,
     /// Who reads answers aloud. Empty for the Windows default.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub speaker: String,
@@ -141,6 +144,7 @@ impl Default for Settings {
             quiet_calls: true,
             hush_music: true,
             talk: false,
+            voice_assist: false,
             speaker: String::new(),
             pace: Pace::Normal,
             aloud: Aloud::Full,
@@ -260,6 +264,22 @@ mod tests {
         }
         let old = Settings::decode(br#"{"talk":true,"speaker":"af_heart"}"#);
         assert_eq!((old.pace, old.aloud), (Pace::Normal, Aloud::Full));
+    }
+    #[test]
+    fn command_assistance_requires_a_separate_opt_in() {
+        let mut settings = Settings::decode(br#"{"talk":true}"#);
+        assert!(settings.talk && !settings.voice_assist);
+        assert!(
+            serde_json::to_value(&settings)
+                .unwrap()
+                .get("voice_assist")
+                .is_none()
+        );
+        settings.voice_assist = true;
+        assert_eq!(
+            Settings::decode(&serde_json::to_vec(&settings).unwrap()),
+            settings
+        );
     }
     #[test]
     fn every_glass_choice_round_trips_and_older_files_keep_theirs() {

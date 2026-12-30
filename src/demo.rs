@@ -466,8 +466,11 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
         "music" => app.panel = Panel::Music,
         "sliver" => app.settings.tuck = Tuck::Sliver,
         "tab" => app.settings.tuck = Tuck::Tab,
-        "settings" | "agents" | "voices" => {
+        "settings" | "agents" | "voices" | "voice-assist" => {
             app.panel = Panel::Settings;
+            if scene == "voice-assist" {
+                app.settings.talk = true;
+            }
             if scene == "agents" {
                 app.picker = Some(Picker::Agent);
             }
@@ -665,6 +668,10 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
                 }
                 Action::RefreshModels => continue,
                 Action::PrepareVoice => continue,
+                Action::Interpret(id, _) => {
+                    emit(Event::Interpretation(id, Ok("UNKNOWN".into())));
+                    continue;
+                }
                 Action::Transcribe(id, _) => {
                     emit(Event::Transcript(
                         id,

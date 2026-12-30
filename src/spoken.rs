@@ -1,7 +1,8 @@
 //! What a person can ask for out loud, and how text sounds when read back.
-//! Everything is matched here, so a request costs nothing and stays on this PC.
+//! Match locally first. Only an unmatched question can use optional assistance.
 use crate::markdown::{Block, Document, Inline};
 
+pub mod assist;
 mod names;
 pub use names::{choose, destination, find, output};
 
@@ -337,6 +338,15 @@ fn fixed(line: &str) -> Option<Request> {
         "play" | "play it" | "resume" | "unpause" => Request::PlayMusic,
         "whos this by" | "who is this by" | "who sings this" => Request::Song,
         "help"
+        | "voice commands"
+        | "list voice commands"
+        | "what commands can i use"
+        | "what voice commands can i use"
+        | "what are the voice commands"
+        | "what can i do"
+        | "what can i do here"
+        | "what can i do with you"
+        | "what else can i do"
         | "what can i say"
         | "what else can i say"
         | "what can i ask"
@@ -364,7 +374,15 @@ pub fn parse(text: &str) -> Request {
             _ => break,
         };
     }
-    if let Some(request) = fixed(&heard.words[from..to].join(" ")) {
+    let line = heard.words[from..to].join(" ");
+    // In "yes, can I do?" the lead swallowed "can" along with the misheard "what".
+    if from > 0
+        && heard.word(from - 1) == "can"
+        && matches!(line.as_str(), "i do" | "i say" | "i ask")
+    {
+        return Request::Help;
+    }
+    if let Some(request) = fixed(&line) {
         return request;
     }
     // "Show me what's running" is a question.
@@ -1145,6 +1163,37 @@ mod tests {
         ] {
             assert_eq!(parse(said), want, "{said}");
         }
+    }
+
+    #[test]
+    fn asking_what_i_can_do_survives_a_misheard_first_word() {
+        for said in [
+            "What can I do?",
+            "What else can I do?",
+            "Hey Perch, what can I do here?",
+            "Yes, can I do?",
+            "Can I do?",
+            "Yeah, can I say, please?",
+            "What commands can I use?",
+            "List voice commands.",
+        ] {
+            assert_eq!(parse(said), Request::Help, "{said}");
+        }
+        for said in [
+            "I do.",
+            "Yes.",
+            "What can I do about this error?",
+            "Can I do that?",
+        ] {
+            assert_ne!(parse(said), Request::Help, "{said}");
+        }
+        assert_eq!(
+            parse("Reply: what can I do?"),
+            Request::Reply {
+                to: None,
+                text: "what can I do?".into()
+            }
+        );
     }
 
     #[test]

@@ -162,6 +162,7 @@ pub enum Msg {
     /// Reading aloud ended, by number.
     TalkRead(u64),
     TalkKey,
+    VoiceAssist,
     /// Whether the talk key is still down.
     TalkCheck,
     TalkHeard(u64, perch::platform::mic::Update),

@@ -212,11 +212,28 @@ impl Local {
         Self::answer(request.call())
     }
     pub fn post(&self, path: &str, body: &[u8], patience: Duration) -> Result<(u16, Value)> {
+        self.post_as(path, "application/octet-stream", body, patience)
+    }
+    pub fn post_json(&self, path: &str, body: &Value, patience: Duration) -> Result<(u16, Value)> {
+        self.post_as(
+            path,
+            "application/json",
+            &serde_json::to_vec(body)?,
+            patience,
+        )
+    }
+    fn post_as(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: &[u8],
+        patience: Duration,
+    ) -> Result<(u16, Value)> {
         let request = self
             .http
             .post(format!("{}{path}", self.origin))
             .header("Authorization", &self.bearer)
-            .header("Content-Type", "application/octet-stream")
+            .header("Content-Type", content_type)
             .config()
             .timeout_global(Some(patience))
             .http_status_as_error(false)

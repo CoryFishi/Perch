@@ -316,6 +316,7 @@ impl App {
                 }
                 return self.transcribed(id, result);
             }
+            Event::Interpretation(id, answer) => return self.talk_interpretation(id, answer),
             Event::Failed(e) => {
                 self.waiting = false;
                 self.sending = None;
@@ -436,10 +437,17 @@ impl App {
             Msg::TalkKey => {
                 self.settings.talk = !self.settings.talk;
                 if !self.settings.talk {
-                    self.talk_dismiss()
+                    self.stop_assistance()
                 }
                 if !self.demo {
                     self.surface.talk_key(self.settings.talk)
+                }
+                self.save_settings()
+            }
+            Msg::VoiceAssist => {
+                self.settings.voice_assist = !self.settings.voice_assist;
+                if !self.settings.voice_assist {
+                    self.stop_assistance()
                 }
                 self.save_settings()
             }

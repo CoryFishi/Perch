@@ -96,6 +96,7 @@ The [guide](docs/guide.md) explains every control.
 # Privacy and permissions
 
 - Prompts go through T3 and its own agent accounts. They run real work and can incur provider charges.
+- [AI help with missed voice questions](docs/guide.md#help-with-missed-questions) is off by default. Turning it on can send short, unmatched transcripts to T3’s cleanup model and incur provider charges.
 - New local threads start in **Auto**, which can approve actions without prompting you. Choose **Ask first** in the model picker to review protected actions yourself.
 - Unsent text, attachments and recordings stay in memory and are lost when you quit. Settings are saved in `%LOCALAPPDATA%\Perch\settings.json`.
 
