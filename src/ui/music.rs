@@ -2,7 +2,7 @@ use super::controls::{track_slider, volume};
 use super::models::hint;
 use super::*;
 use iced::widget::{column, tooltip::Position};
-use perch::platform::sound::{Repeat, Track};
+use perch::platform::sound::{CallApp, Repeat, Track};
 
 fn clock(ms: u32) -> String {
     let s = ms / 1000;
@@ -118,7 +118,11 @@ impl App {
         let about = column![
             line(short(&track.title, 60), 17, INK).font(HEAVY),
             line(short(&track.artist, 70), 13, SOFT),
-            line(short(&track.album, 70), 12, MUTED),
+            match self.audio.call {
+                Some(CallApp::Teams) => line("Paused for your Teams call", 12, AMBER),
+                Some(CallApp::Discord) => line("Turned down for your Discord call", 12, AMBER),
+                None => line(short(&track.album, 70), 12, MUTED),
+            },
             Space::new().height(Fill),
             transport
         ]

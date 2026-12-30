@@ -155,6 +155,7 @@ pub enum Msg {
     /// Index in `App::monitors`, or follow the mouse.
     Monitor(Option<usize>),
     Chime,
+    QuietCalls,
     AgentIcon(AgentIcon),
     Shortcut(usize),
     Clear,

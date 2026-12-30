@@ -2,6 +2,15 @@
 
 Tested locally on December 29, 2026 with Windows 11 x64 build 26300 and T3 Code Nightly 0.1.19-nightly.20261228.6952. The original build used Rust 1.100.1 (MSVC).
 
+## Music during calls
+
+Checked with real calls on December 30, 2026, using the debug build.
+
+- A Discord voice channel turned Spotify down from 27% to 8%. The volume was back at 27% after leaving.
+- A Teams meeting with one person paused Spotify. Three checks over about ten seconds while muted still found the call. Spotify was playing again after leaving.
+- The Windows microphone privacy record had stopped updating on this PC and missed the Discord call. Perch reads the live audio sessions instead.
+- Teams recording through a web view, calls in a browser and changing the output during a call were not tried with real calls.
+
 ## One text box with attachments and dictation
 
 The debug build passed its unit tests, the isolated T3 tests and all eight Windows tests on December 29, 2026.

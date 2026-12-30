@@ -299,6 +299,7 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
             repeat: Some(audio::Repeat::Off),
             art: Some(Arc::new(audio::Art::new(&sample_cover()))),
         }),
+        call: None,
         mic_id: Some("m".into()),
         mic_muted: Some(false),
         master: Some(65),

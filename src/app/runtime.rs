@@ -36,6 +36,7 @@ impl App {
             app.t3 = Some(cmd);
             bridge("T3 updates", responses, tx.clone(), Msg::T3);
             let (cmd, snapshots) = sound::spawn();
+            let _ = cmd.send(sound::Command::QuietCalls(app.settings.quiet_calls));
             app.sound = Some(cmd);
             bridge("Audio updates", snapshots, tx, |s| Msg::Audio(Arc::new(s)));
         }

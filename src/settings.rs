@@ -48,6 +48,9 @@ pub struct Settings {
     pub floating: bool,
     pub shortcut: usize,
     pub chime: bool,
+    /// Pause or lower Spotify during calls.
+    #[serde(skip_serializing_if = "Clone::clone")]
+    pub quiet_calls: bool,
     pub agent_icon: AgentIcon,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_model: Option<perch::t3::ModelPreference>,
@@ -68,6 +71,7 @@ impl Default for Settings {
             floating: false,
             shortcut: 0,
             chime: true,
+            quiet_calls: true,
             agent_icon: AgentIcon::default(),
             last_model: None,
             remote_models: Default::default(),
@@ -178,6 +182,15 @@ mod tests {
         }
         assert_eq!(Settings::decode(br#"{"glass":true}"#).look(), Look::Blur);
         assert_eq!(Settings::decode(br#"{"glass":false}"#).look(), Look::Solid);
+    }
+    #[test]
+    fn quieting_calls_is_on_until_turned_off() {
+        assert!(Settings::decode(br#"{"floating":true}"#).quiet_calls);
+        let p = Settings {
+            quiet_calls: false,
+            ..Settings::default()
+        };
+        assert!(!Settings::decode(&serde_json::to_vec(&p).unwrap()).quiet_calls);
     }
     #[test]
     fn preferences_round_trip_without_conversation_content() {

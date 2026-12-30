@@ -81,6 +81,12 @@ Click the bot and then the gear. In [**Agent icon**](screens/agents.png), choose
 
 Perch moves one bar between screens and follows the mouse, no click needed. An open panel stays where it is until you close it. To keep the bar on one screen, choose it under **Monitor**. If that monitor is disconnected, the bar follows the mouse until it returns. Full-screen apps suppress the compact window and alert sounds. The shortcut can still summon Scratch. The temporary alert shows the thread that completed, failed or needs a decision. Click the alert to open it. Turn the sound off or try the soft cue in Settings.
 
+## Music during calls
+
+**Quiet Spotify on calls** in Settings is on by default. When Teams starts a call, Perch pauses Spotify and resumes it a few seconds after the call ends. During a Discord call, it turns Spotify down to 30% of its volume and puts it back afterward. Music that was already paused stays paused. If you press play or change Spotify’s volume during the call, Perch keeps your choice.
+
+Perch counts Teams or Discord as being on a call while it is using a microphone. It reads this from the Windows list of audio sessions and never opens the microphone or contacts either app. A microphone test or an empty Discord voice channel also counts. Calls in a browser do not. Quitting Perch restores the volume but leaves paused music paused. If Perch is closed by force during a Discord call, turn Spotify back up in **Sound**.
+
 ## Screens from the app
 
 These examples use simulated projects, profiles, threads, music and devices. [Scratch](screens/scratch.png), [Threads](screens/activity.png), [Environments](screens/environments.png), [Projects](screens/projects.png), [Selected project](screens/float-filtered.png), [Question](screens/float-question.png), [Music](screens/music.png), [Sound mixer](screens/mixer.png) and [Settings](screens/settings.png) show the other controls. The Windows region clips the area beside and under the Floating pill after rendering.
@@ -93,7 +99,7 @@ These examples use simulated projects, profiles, threads, music and devices. [Sc
 - **Auto** can approve actions without prompting you. To review protected actions yourself, choose **Ask first** in the model picker before starting the thread. **Full access** requires an explicit selection and displays a warning in the composer.
 - The app uses T3's own agent accounts and permissions. Real prompts run real work and can incur provider charges. If a send times out, check the thread in T3 before trying again.
 - Review cards use T3's permitted choices. Session and project approvals may affect future actions. Perch displays warnings and checks that the same request and proposed edit are still live before sending a decision. If T3 supplies paths without a patch, the card says so. Secret, sign-in and unsupported requests stay in T3.
-- Perch saves the layout, glass, monitor, shortcut, alert sound, agent icon and model preferences in `%LOCALAPPDATA%\Perch\settings.json`. Each preference contains only the environment, profile and model identifiers plus an available reasoning option. Unsent text, attachments and recordings are held in memory and lost on exit. T3 stores work you submit. A copy button writes the selected message, code block or diff to your Windows clipboard.
+- Perch saves the layout, glass, monitor, shortcut, alert sound, call setting, agent icon and model preferences in `%LOCALAPPDATA%\Perch\settings.json`. Each preference contains only the environment, profile and model identifiers plus an available reasoning option. Unsent text, attachments and recordings are held in memory and lost on exit. T3 stores work you submit. A copy button writes the selected message, code block or diff to your Windows clipboard.
 - An agent chooses the links in its replies. Perch opens only http and https addresses, never launches a linked file and refuses network paths. It has no button to run a code block.
 
 ## Compatibility and recovery

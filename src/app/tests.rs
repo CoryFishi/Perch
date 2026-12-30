@@ -1120,6 +1120,29 @@ fn project_button_has_a_gutter_before_the_scrollbar() {
 }
 
 #[test]
+fn quieting_calls_tells_the_worker_and_quitting_releases_it() {
+    let mut a = test_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.sound = Some(tx);
+    let _ = a.update(Msg::QuietCalls);
+    let _ = a.update(Msg::QuietCalls);
+    assert_eq!(
+        rx.try_iter()
+            .filter(|c| matches!(c, sound::Command::QuietCalls(_)))
+            .collect::<Vec<_>>(),
+        [
+            sound::Command::QuietCalls(false),
+            sound::Command::QuietCalls(true)
+        ]
+    );
+    let _ = a.update(Msg::Quit);
+    assert_eq!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    );
+}
+
+#[test]
 fn only_the_sound_panel_can_toggle_the_microphone() {
     let mut a = test_app();
     a.audio = Arc::new(sound::Snapshot {

@@ -1,7 +1,7 @@
 //! Windows audio and Spotify. Only data and commands cross the worker boundary.
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::{
     PlaySoundA, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_NOSTOP, SND_SYSTEM,
@@ -11,10 +11,12 @@ use windows::core::PCSTR;
 
 mod art;
 mod audio;
+mod calls;
 mod launch;
 mod policy;
 mod spotify;
 pub use art::{Art, Picture};
+pub use calls::{CallApp, Calls};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Snapshot {
@@ -26,6 +28,8 @@ pub struct Snapshot {
     pub master: Option<u8>,
     pub apps: Vec<AppVolume>,
     pub track: Option<Track>,
+    /// The call Spotify is paused or turned down for.
+    pub call: Option<CallApp>,
     pub error: Option<String>,
 }
 
@@ -51,9 +55,7 @@ impl Snapshot {
 
     /// Spotify's own level in the Windows mixer, when it has an audio session.
     pub fn spotify_volume(&self) -> Option<&AppVolume> {
-        self.apps
-            .iter()
-            .find(|app| app.name.eq_ignore_ascii_case("Spotify"))
+        self.apps.iter().find(|app| app.is_spotify())
     }
 }
 
@@ -69,6 +71,12 @@ pub struct AppVolume {
     pub id: String,
     pub name: String,
     pub level: u8,
+}
+
+impl AppVolume {
+    fn is_spotify(&self) -> bool {
+        self.name.eq_ignore_ascii_case("Spotify")
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -143,6 +151,8 @@ impl Repeat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     MixerVisible(bool),
+    /// Quiet Spotify during calls. Off until asked.
+    QuietCalls(bool),
     SetMaster {
         id: String,
         level: u8,
@@ -175,9 +185,12 @@ pub fn spawn() -> (Sender<Command>, Receiver<Snapshot>) {
     let (commands, requests) = mpsc::channel();
     let (updates, snapshots) = mpsc::channel();
     let worker = updates.clone();
+    let (running, stopped) = mpsc::channel();
+    *STOPPED.lock().unwrap() = Some(stopped);
     if std::thread::Builder::new()
         .name("Perch audio".into())
         .spawn(move || {
+            let _running: Sender<()> = running;
             if let Some(_apartment) = Apartment::init() {
                 run(requests, worker);
             } else {
@@ -189,6 +202,53 @@ pub fn spawn() -> (Sender<Command>, Receiver<Snapshot>) {
         unavailable(updates);
     }
     (commands, snapshots)
+}
+
+/// One read-only look, for diagnostics.
+pub fn detect_calls() -> Option<Calls> {
+    let _apartment = Apartment::init()?;
+    let mut audio = audio::Audio::default();
+    audio.refresh(&mut Snapshot::default(), false);
+    audio.calls()
+}
+
+static STOPPED: Mutex<Option<Receiver<()>>> = Mutex::new(None);
+
+/// Call before exit, after dropping the command sender. Gives the worker a
+/// moment to put back a volume it lowered for a call.
+pub fn finish() {
+    let stopped = STOPPED.lock().unwrap().take();
+    if let Some(stopped) = stopped {
+        let _ = stopped.recv_timeout(Duration::from_secs(2));
+    }
+}
+
+/// Lets `calls` act on Spotify through this worker's connections.
+struct Controls<'a> {
+    audio: &'a audio::Audio,
+    spotify: &'a mut spotify::Spotify,
+    playing: Option<bool>,
+    changed: bool,
+}
+
+impl calls::Player for Controls<'_> {
+    fn playing(&self) -> Option<bool> {
+        self.playing
+    }
+    fn set_playing(&mut self, on: bool) -> bool {
+        self.changed = true;
+        self.spotify.set_playing(on).is_some()
+    }
+    fn level(&mut self) -> Option<calls::Level> {
+        self.audio.spotify_level()
+    }
+    fn level_on(&mut self, place: &calls::Level) -> Option<u8> {
+        self.audio.level_on(place)
+    }
+    fn set_level(&mut self, place: &calls::Level, level: u8) {
+        self.changed = true;
+        self.audio.set_level_on(place, level)
+    }
 }
 
 // Apartment teardown must happen on the initializing thread.
@@ -228,6 +288,8 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
     let mut next_mixer = Some(next_audio);
     let mut next_media = next_audio;
     let mut clear_error = next_audio;
+    let mut quiet = calls::Quiet::default();
+    let mut next_calls = None;
     loop {
         let now = Instant::now();
         if let Some(error) = launcher.poll(now) {
@@ -248,6 +310,24 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
             snapshot.track = spotify.read();
             next_media = Instant::now() + Duration::from_millis(1000);
         }
+        if next_calls.is_some_and(|due| now >= due) {
+            let mut player = Controls {
+                audio: &audio,
+                spotify: &mut spotify,
+                playing: snapshot.track.as_ref().map(|track| track.playing),
+                changed: false,
+            };
+            if let Some(calls) = audio.calls() {
+                quiet.step(calls, now, &mut player);
+            }
+            if player.changed {
+                next_audio = now;
+                next_mixer = Some(now);
+                next_media = now;
+            }
+            snapshot.call = quiet.reason();
+            next_calls = Some(Instant::now() + Duration::from_secs(1));
+        }
         if sent.as_ref() != Some(&snapshot) {
             if updates.send(snapshot.clone()).is_err() {
                 break;
@@ -259,6 +339,7 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
         } else {
             let wait = next_audio
                 .min(next_media)
+                .min(next_calls.unwrap_or(next_media))
                 .saturating_duration_since(Instant::now());
             match requests.recv_timeout(wait) {
                 Ok(command) => command,
@@ -275,6 +356,21 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
                 if show {
                     next_audio = now;
                 }
+                continue;
+            }
+            Command::QuietCalls(on) => {
+                if !on {
+                    quiet.stop(&mut Controls {
+                        audio: &audio,
+                        spotify: &mut spotify,
+                        playing: None,
+                        changed: false,
+                    });
+                    snapshot.call = None;
+                    next_audio = now;
+                    next_mixer = Some(now);
+                }
+                next_calls = on.then_some(now);
                 continue;
             }
             Command::SetMaster { .. } => {
@@ -337,6 +433,12 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
         snapshot.error = result.err().map(String::from);
         clear_error = Instant::now() + Duration::from_secs(5);
     }
+    quiet.stop(&mut Controls {
+        audio: &audio,
+        spotify: &mut spotify,
+        playing: None,
+        changed: false,
+    });
 }
 
 fn chime() {

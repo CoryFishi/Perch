@@ -7,7 +7,7 @@ use std::ptr;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::S_OK;
 use windows::Win32::Media::Audio::{
-    AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
+    AudioSessionStateActive, AudioSessionStateExpired, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
     Endpoints::IAudioEndpointVolume, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
     IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eCapture, eConsole, eRender,
 };
@@ -17,9 +17,13 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::core::{Interface, Owned, PWSTR};
+use windows::core::{HSTRING, Interface, Owned, PWSTR};
 
-use super::{AppVolume, Command, Output, Snapshot, policy};
+use super::{
+    AppVolume, Command, Output, Snapshot,
+    calls::{Calls, Level},
+    policy,
+};
 
 #[derive(Default)]
 pub(super) struct Audio {
@@ -159,6 +163,60 @@ impl Audio {
         .then_some(())
     }
 
+    /// None when Windows cannot say. Call apps may use any microphone.
+    pub(super) fn calls(&self) -> Option<Calls> {
+        let devices = self.devices.as_ref()?;
+        let inputs = unsafe { devices.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) }.ok()?;
+        let mut recorders = Vec::new();
+        for index in 0..unsafe { inputs.GetCount() }.ok()? {
+            // A device can disappear during the scan.
+            let _ = unsafe { inputs.Item(index) }
+                .ok()
+                .and_then(|device| recording(&device, &mut recorders));
+        }
+        Some(Calls::from_recorders(&recorders))
+    }
+
+    /// Spotify on the default output, read now rather than from the last scan.
+    pub(super) fn spotify_level(&self) -> Option<Level> {
+        let output = self.current_output()?;
+        let apps = grouped(output.sessions()?.into_iter().map(|(row, _)| row));
+        let app = apps.into_iter().find(AppVolume::is_spotify)?;
+        Some(Level {
+            output: output.id.clone(),
+            app: app.id,
+            level: app.level,
+        })
+    }
+
+    // The default output may have changed since the level was read.
+    fn sessions_on(&self, output: &str) -> Option<Vec<(AppVolume, ISimpleAudioVolume)>> {
+        let device = unsafe { self.devices.as_ref()?.GetDevice(&HSTRING::from(output)) }.ok()?;
+        Endpoint {
+            id: output.into(),
+            device,
+            volume: None,
+        }
+        .sessions()
+    }
+
+    pub(super) fn level_on(&self, place: &Level) -> Option<u8> {
+        let rows = self.sessions_on(&place.output)?;
+        grouped(rows.into_iter().map(|(row, _)| row))
+            .into_iter()
+            .find(|app| app.id == place.app)
+            .map(|app| app.level)
+    }
+
+    pub(super) fn set_level_on(&self, place: &Level, level: u8) {
+        for (row, volume) in self.sessions_on(&place.output).unwrap_or_default() {
+            if row.id == place.app {
+                let scalar = f32::from(level.min(100)) / 100.;
+                let _ = unsafe { volume.SetMasterVolume(scalar, ptr::null()) };
+            }
+        }
+    }
+
     pub(super) fn set_mic(&self, command: &Command, worker: &Snapshot) -> Option<()> {
         let input = self.input.as_ref()?;
         let devices = self.devices.as_ref()?;
@@ -184,6 +242,28 @@ impl Audio {
             default_device(devices, eRender, role).is_some_and(|(_, current)| current == id)
         })
     }
+}
+
+fn recording(device: &IMMDevice, found: &mut Vec<(u32, String)>) -> Option<()> {
+    let manager: IAudioSessionManager2 = unsafe { device.Activate(CLSCTX_ALL, None) }.ok()?;
+    let sessions = unsafe { manager.GetSessionEnumerator() }.ok()?;
+    for index in 0..unsafe { sessions.GetCount() }.ok()? {
+        let Ok(session) = (unsafe { sessions.GetSession(index) }) else {
+            continue;
+        };
+        if unsafe { session.GetState() }.ok() != Some(AudioSessionStateActive) {
+            continue;
+        }
+        let id = session
+            .cast::<IAudioSessionControl2>()
+            .and_then(|session| unsafe { session.GetProcessId() });
+        if let Ok(id) = id
+            && let Some(path) = process_path(id)
+        {
+            found.push((id, path));
+        }
+    }
+    Some(())
 }
 
 fn default_device(
@@ -422,6 +502,21 @@ mod tests {
                     .any(|app| app.id == id && app.level == level)
             );
         }
+        // Calls restore a level by output, even one that is no longer the default.
+        let place = Level {
+            output: state.output_id.clone().expect("Default output"),
+            app: id,
+            level: before,
+        };
+        for level in [change, before] {
+            audio.set_level_on(&place, level);
+            assert_eq!(audio.level_on(&place), Some(level));
+        }
+        let gone = Level {
+            output: "missing".into(),
+            ..place
+        };
+        assert_eq!(audio.level_on(&gone), None);
         drop(volume);
         drop(client);
         Ok(())

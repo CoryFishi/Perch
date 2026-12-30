@@ -361,6 +361,20 @@ impl App {
                     .align_y(Center)
                     .spacing(9),
             )
+            .push(toggle(
+                "headphones",
+                "Quiet Spotify on calls",
+                p.quiet_calls,
+                Msg::QuietCalls,
+            ))
+            .push(
+                container(label(
+                    "Pauses for Teams and turns down for Discord",
+                    12,
+                    MUTED,
+                ))
+                .padding([0, 6]),
+            )
             .push(rule())
             .push(
                 row![

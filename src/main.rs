@@ -54,6 +54,10 @@ fn diagnose() {
     } else {
         println!("Windows audio is unavailable.")
     }
+    match perch::platform::sound::detect_calls() {
+        Some(calls) => println!("Calls. Teams {}, Discord {}.", calls.teams, calls.discord),
+        None => println!("Calls are unavailable."),
+    }
 }
 
 fn main() -> iced::Result {
@@ -85,7 +89,7 @@ fn main() -> iced::Result {
         },
         ..Default::default()
     };
-    iced::application(App::boot, App::update, App::view)
+    let result = iced::application(App::boot, App::update, App::view)
         .title(if demo { "Perch demo" } else { "Perch" })
         .theme(|_: &App| Theme::Dark)
         .style(|app, _| iced::theme::Style {
@@ -101,5 +105,7 @@ fn main() -> iced::Result {
         .default_font(Font::with_name("Segoe UI"))
         .window(options)
         .subscription(App::subscriptions)
-        .run()
+        .run();
+    perch::platform::sound::finish();
+    result
 }

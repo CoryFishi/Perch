@@ -411,7 +411,11 @@ impl App {
                     self.goto(Panel::Compact)
                 }
             }
-            Msg::Quit => task = iced::exit(),
+            Msg::Quit => {
+                // Ends the audio worker, which restores a volume lowered for a call.
+                self.sound = None;
+                task = iced::exit()
+            }
             Msg::Panel(panel) => task = self.nav(panel),
             Msg::Attention => {
                 let was = self.attention && matches!(self.panel, Panel::Threads | Panel::Thread);
@@ -867,6 +871,11 @@ impl App {
             }
             Msg::Chime => {
                 self.settings.chime = !self.settings.chime;
+                self.save_settings()
+            }
+            Msg::QuietCalls => {
+                self.settings.quiet_calls = !self.settings.quiet_calls;
+                self.sound_command(sound::Command::QuietCalls(self.settings.quiet_calls));
                 self.save_settings()
             }
             Msg::AgentIcon(icon) => {

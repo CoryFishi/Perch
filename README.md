@@ -80,6 +80,7 @@ These use simulated projects, profiles, threads, music and devices. There are [m
 - **Spotify.** Album cover, seeking, previous, next, shuffle, repeat and volume.
 - **Mixer.** Output device, master volume and a slider for each app.
 - **Microphone.** Mute or unmute the default Windows input.
+- **Calls.** [Pause Spotify for Teams](docs/guide.md#music-during-calls) and turn it down for Discord, then put it back.
 
 ### The bar
 

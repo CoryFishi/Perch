@@ -90,6 +90,18 @@ impl Spotify {
         let (session, playing) = self.session()?;
         send(&session, playing, command)
     }
+
+    /// Never a toggle, so a late command cannot do the opposite.
+    pub(super) fn set_playing(&mut self, on: bool) -> Option<()> {
+        let (session, playing) = self.session()?;
+        let controls = session.GetPlaybackInfo().ok()?.Controls().ok()?;
+        let operation = match (playing, on) {
+            (true, false) if controls.IsPauseEnabled().ok()? => session.TryPauseAsync(),
+            (false, true) if controls.IsPlayEnabled().ok()? => session.TryPlayAsync(),
+            _ => return None,
+        };
+        wait_for(operation.ok()?, Duration::from_millis(750))?.then_some(())
+    }
 }
 
 fn properties(session: &Session) -> Option<Properties> {
