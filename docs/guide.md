@@ -92,6 +92,8 @@ Under **Reads with** in Settings, [choose who reads](screens/voices.png). Window
 
 **Reading speed** goes from **Slow** to **Faster**. Under **Read aloud**, **Short** reads the start of a reply and waits for “keep going”. **Off** shows the answers without speaking.
 
+Spotify pauses while you hold the key and until Perch finishes its answer, then plays again. Music that was already paused stays paused, and “pause the music” keeps it that way. Turn this off with **Pause Spotify for voice** in Settings.
+
 ## Reasoning and permissions
 
 Click the model name in [New thread](screens/scratch.png). In the [model picker](screens/reasoning.png), choose a level under **Reasoning** on the right and a permission mode along the bottom. Click **Done** to return to the draft. On narrow screens, hover over a profile badge to see the full name.

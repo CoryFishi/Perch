@@ -76,6 +76,10 @@ impl Spotify {
         })
     }
 
+    pub(super) fn playing(&mut self) -> Option<bool> {
+        self.session().map(|(_, playing)| playing)
+    }
+
     pub(super) fn read(&mut self) -> Option<Track> {
         let (session, playing) = self.session()?;
         let properties = properties(&session)?;

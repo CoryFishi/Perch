@@ -16,7 +16,7 @@ snap = "1"
 uuid = { version = "1", features = ["v4"] }
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "crisp", "tokio", "svg", "image-without-codecs", "advanced"] }
 raw-window-handle = "0.6"
-tokio = { version = "1", features = ["time", "rt-multi-thread"] }
+tokio = { version = "1", features = ["time", "rt-multi-thread", "sync"] }
 png = "0.18"
 image = { version = "0.25", default-features = false, features = ["ico", "png", "jpeg", "gif", "webp", "bmp"] }
 resvg = { version = "0.45", default-features = false }

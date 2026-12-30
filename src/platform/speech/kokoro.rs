@@ -64,6 +64,9 @@ pub fn start(files: PathBuf, out: Sender<Order>, now: Arc<AtomicU64>) -> Sender<
                             rest = after;
                             first = false;
                         }
+                        if rest.is_empty() {
+                            let _ = out.send(Order::Made(turn));
+                        }
                     }
                     Err(RecvTimeoutError::Timeout) => engine.session = None,
                     Err(RecvTimeoutError::Disconnected) => break,

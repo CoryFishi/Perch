@@ -469,7 +469,14 @@ impl App {
         });
         body = body
             .push(choices("clock", "Reading speed", paces.into()))
-            .push(choices("chat", "Read aloud", lengths.into()));
+            .push(choices("chat", "Read aloud", lengths.into()))
+            .push(toggle(
+                "pause",
+                "Pause Spotify for voice",
+                p.hush_music,
+                Msg::HushMusic,
+            ))
+            .push(container(label("While you talk and Perch reads", 12, MUTED)).padding([0, 6]));
         let chime = toggle("bell", "Soft alert sound", p.chime, Msg::Chime);
         body = body
             .push(

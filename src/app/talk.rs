@@ -51,6 +51,11 @@ pub struct Talk {
     shown: u64,
     /// The voice starts with its first words.
     speaker: Option<Speaker>,
+    /// What is being read aloud, by number.
+    pub(super) reading: Option<u64>,
+    readings: u64,
+    /// Spotify was asked to wait.
+    hushing: bool,
     said: String,
     rest: String,
     /// Read this from the thread once it arrives.
@@ -147,6 +152,7 @@ impl App {
 
     pub(super) fn talk_hush(&mut self) {
         self.talk.awaiting = None;
+        self.talk.reading = None;
         if let Some(speaker) = &self.talk.speaker {
             speaker.stop()
         }
@@ -230,10 +236,35 @@ impl App {
 
     fn say(&mut self, text: &str) -> Task<Msg> {
         self.talk.said = text.into();
-        if self.settings.aloud != Aloud::Off {
-            self.speak(text)
+        let shown = self.show(text);
+        if self.settings.aloud == Aloud::Off {
+            return shown;
         }
-        self.show(text)
+        let Some(done) = self.speak(text) else {
+            return shown;
+        };
+        self.talk.readings += 1;
+        let turn = self.talk.readings;
+        self.talk.reading = Some(turn);
+        // It's dropped rather than sent, which ends the wait too.
+        Task::batch([shown, Task::perform(done, move |_| Msg::TalkRead(turn))])
+    }
+
+    /// Keeps Spotify paused from the first word to the end of the answer.
+    pub(super) fn hush_music(&mut self) {
+        let talk = &self.talk;
+        // An answer is on its way. The line fades if it never comes.
+        let coming = !talk.line.is_empty()
+            && (talk.awaiting.is_some() || talk.sending.is_some() || talk.change.is_some());
+        let hush = self.settings.hush_music && (self.talking() || talk.reading.is_some() || coming);
+        if hush != talk.hushing {
+            self.talk.hushing = hush;
+            self.sound_command(sound::Command::Hush(hush))
+        }
+    }
+
+    pub(super) fn talk_done(&mut self, turn: u64) {
+        self.talk.reading.take_if(|now| *now == turn);
     }
 
     fn speaker(&mut self) -> Option<&Speaker> {
@@ -247,14 +278,13 @@ impl App {
         )
     }
 
-    fn speak(&mut self, text: &str) {
+    /// The result resolves when it ends.
+    fn speak(&mut self, text: &str) -> Option<tokio::sync::oneshot::Receiver<()>> {
         let reading = speech::Reading {
             voice: self.settings.speaker.clone(),
             rate: self.settings.pace.rate(),
         };
-        if let Some(speaker) = self.speaker() {
-            speaker.say(text, reading)
-        }
+        self.speaker().map(|speaker| speaker.say(text, reading))
     }
 
     fn voice_folder() -> std::path::PathBuf {
@@ -338,13 +368,13 @@ impl App {
     fn use_speaker(&mut self, id: String) {
         self.settings.speaker = id;
         self.save_settings();
-        self.speak("This is how I'll read to you. Two threads are waiting.")
+        self.speak("This is how I'll read to you. Two threads are waiting.");
     }
 
     pub(super) fn choose_pace(&mut self, pace: Pace) {
         self.settings.pace = pace;
         self.save_settings();
-        self.speak("This is how fast I'll read to you.")
+        self.speak("This is how fast I'll read to you.");
     }
 
     pub(super) fn choose_aloud(&mut self, aloud: Aloud) {

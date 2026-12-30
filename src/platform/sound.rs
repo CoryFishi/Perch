@@ -12,6 +12,7 @@ use windows::core::PCSTR;
 mod art;
 mod audio;
 mod calls;
+mod hush;
 mod launch;
 mod policy;
 mod spotify;
@@ -30,6 +31,8 @@ pub struct Snapshot {
     pub track: Option<Track>,
     /// The call Spotify is paused or turned down for.
     pub call: Option<CallApp>,
+    /// Paused for the voice, so it plays again afterward.
+    pub hushed: bool,
     pub error: Option<String>,
 }
 
@@ -155,6 +158,10 @@ pub enum Command {
     Look,
     /// Quiet Spotify during calls. Off until asked.
     QuietCalls(bool),
+    /// Pause Spotify while the voice is in use.
+    Hush(bool),
+    /// Leave music paused after the voice.
+    StayPaused,
     SetMaster {
         id: String,
         level: u8,
@@ -217,7 +224,7 @@ pub fn detect_calls() -> Option<Calls> {
 static STOPPED: Mutex<Option<Receiver<()>>> = Mutex::new(None);
 
 /// Call before exit, after dropping the command sender. Gives the worker a
-/// moment to put back a volume it lowered for a call.
+/// moment to put back what it changed for a call or the voice.
 pub fn finish() {
     let stopped = STOPPED.lock().unwrap().take();
     if let Some(stopped) = stopped {
@@ -225,19 +232,27 @@ pub fn finish() {
     }
 }
 
+/// How often to look at Spotify while the voice is in use.
+const HUSH: Duration = Duration::from_millis(200);
+
 /// Lets `calls` act on Spotify through this worker's connections.
 struct Controls<'a> {
     audio: &'a audio::Audio,
     spotify: &'a mut spotify::Spotify,
+    hush: &'a mut hush::Hush,
     playing: Option<bool>,
     changed: bool,
 }
 
 impl calls::Player for Controls<'_> {
     fn playing(&self) -> Option<bool> {
-        self.playing
+        // A pause for the voice is over before the call is.
+        self.playing.map(|on| on || self.hush.holding())
     }
     fn set_playing(&mut self, on: bool) -> bool {
+        if self.hush.trade(on) {
+            return true;
+        }
         self.changed = true;
         self.spotify.set_playing(on).is_some()
     }
@@ -292,6 +307,8 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
     let mut clear_error = next_audio;
     let mut quiet = calls::Quiet::default();
     let mut next_calls = None;
+    let mut hush = hush::Hush::default();
+    let mut next_hush = None;
     loop {
         let now = Instant::now();
         if let Some(error) = launcher.poll(now) {
@@ -308,6 +325,15 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
             }
             next_audio = Instant::now() + Duration::from_millis(500);
         }
+        if next_hush.is_some_and(|due| now >= due) {
+            let playing = spotify.playing();
+            hush.step(playing, now, |on| {
+                next_media = now;
+                spotify.set_playing(on).is_some()
+            });
+            next_hush = hush.active().then(|| Instant::now() + HUSH);
+        }
+        snapshot.hushed = hush.holding();
         if now >= next_media {
             snapshot.track = spotify.read();
             next_media = Instant::now() + Duration::from_millis(1000);
@@ -316,6 +342,7 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
             let mut player = Controls {
                 audio: &audio,
                 spotify: &mut spotify,
+                hush: &mut hush,
                 playing: snapshot.track.as_ref().map(|track| track.playing),
                 changed: false,
             };
@@ -328,6 +355,7 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
                 next_media = now;
             }
             snapshot.call = quiet.reason();
+            snapshot.hushed = hush.holding();
             next_calls = Some(Instant::now() + Duration::from_secs(1));
         }
         if sent.as_ref() != Some(&snapshot) {
@@ -342,6 +370,7 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
             let wait = next_audio
                 .min(next_media)
                 .min(next_calls.unwrap_or(next_media))
+                .min(next_hush.unwrap_or(next_media))
                 .saturating_duration_since(Instant::now());
             match requests.recv_timeout(wait) {
                 Ok(command) => command,
@@ -365,11 +394,21 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
                 next_mixer = Some(now);
                 continue;
             }
+            Command::Hush(on) => {
+                hush.set(on);
+                next_hush = Some(now);
+                continue;
+            }
+            Command::StayPaused => {
+                hush.give();
+                continue;
+            }
             Command::QuietCalls(on) => {
                 if !on {
                     quiet.stop(&mut Controls {
                         audio: &audio,
                         spotify: &mut spotify,
+                        hush: &mut hush,
                         playing: None,
                         changed: false,
                     });
@@ -440,9 +479,14 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
         snapshot.error = result.err().map(String::from);
         clear_error = Instant::now() + Duration::from_secs(5);
     }
+    // Nobody is left to finish talking.
+    if hush.holding() {
+        spotify.set_playing(true);
+    }
     quiet.stop(&mut Controls {
         audio: &audio,
         spotify: &mut spotify,
+        hush: &mut hush,
         playing: None,
         changed: false,
     });

@@ -105,6 +105,9 @@ pub struct Settings {
     /// Pause or lower Spotify during calls.
     #[serde(skip_serializing_if = "Clone::clone")]
     pub quiet_calls: bool,
+    /// Pause Spotify while talking to Perch and hearing its answer.
+    #[serde(skip_serializing_if = "Clone::clone")]
+    pub hush_music: bool,
     /// Hold Ctrl + Alt + V to speak. Off until asked for.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub talk: bool,
@@ -136,6 +139,7 @@ impl Default for Settings {
             shortcut: 0,
             chime: true,
             quiet_calls: true,
+            hush_music: true,
             talk: false,
             speaker: String::new(),
             pace: Pace::Normal,
@@ -269,13 +273,16 @@ mod tests {
         assert_eq!(Settings::decode(br#"{"glass":false}"#).look(), Look::Solid);
     }
     #[test]
-    fn quieting_calls_is_on_until_turned_off() {
-        assert!(Settings::decode(br#"{"floating":true}"#).quiet_calls);
+    fn quieting_music_is_on_until_turned_off() {
+        let old = Settings::decode(br#"{"floating":true}"#);
+        assert!(old.quiet_calls && old.hush_music);
         let p = Settings {
             quiet_calls: false,
+            hush_music: false,
             ..Settings::default()
         };
-        assert!(!Settings::decode(&serde_json::to_vec(&p).unwrap()).quiet_calls);
+        let saved = Settings::decode(&serde_json::to_vec(&p).unwrap());
+        assert!(!saved.quiet_calls && !saved.hush_music);
     }
     #[test]
     fn preferences_round_trip_without_conversation_content() {

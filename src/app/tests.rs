@@ -2282,7 +2282,10 @@ fn sound_is_changed_by_voice_and_a_mute_is_confirmed() {
     let heard = |a: &mut App, words: &str| {
         say(a, words);
         rx.try_iter()
-            .filter(|c| !matches!(c, sound::Command::Look | sound::Command::MixerVisible(_)))
+            .filter(|c| {
+                use sound::Command::{Hush, Look, MixerVisible};
+                !matches!(c, Look | Hush(_) | MixerVisible(_))
+            })
             .collect::<Vec<_>>()
     };
     let master = |level| sound::Command::SetMaster {
@@ -2326,6 +2329,86 @@ fn sound_is_changed_by_voice_and_a_mute_is_confirmed() {
     assert!(a.talk.line.starts_with("Muted."));
     act(&mut a, Msg::TalkUnsure(2));
     assert!(a.talk.line.starts_with("Muted."));
+}
+
+#[test]
+fn spotify_waits_from_the_first_word_to_the_end_of_the_answer() {
+    let (mut a, _rx) = voice_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.sound = Some(tx);
+    let hushes = || {
+        rx.try_iter()
+            .filter_map(|c| match c {
+                sound::Command::Hush(on) => Some(on),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    act(&mut a, Msg::Native(Native::Talk));
+    assert_eq!(hushes(), [true]);
+    a.talk_release();
+    let id = a.voice.next_id() - 1;
+    let audio = perch::platform::mic::Update::Done(Ok(Arc::default()));
+    act(&mut a, Msg::TalkHeard(id, audio));
+    assert!(hushes().is_empty(), "It is still working on it");
+    // The demo has no voice, so stand in for one.
+    a.talk.reading = Some(7);
+    let words = Ok("What needs me?".to_owned());
+    act(&mut a, Msg::T3(t3::Event::Transcript(id, words)));
+    assert!(hushes().is_empty());
+    act(&mut a, Msg::TalkRead(6));
+    assert!(hushes().is_empty(), "An older answer ended");
+    // Talking over the answer doesn't let the music back in.
+    act(&mut a, Msg::Native(Native::Talk));
+    act(&mut a, Msg::TalkRead(7));
+    assert!(hushes().is_empty());
+    act(&mut a, Msg::TalkDismiss);
+    assert_eq!(hushes(), [false]);
+
+    // It waits for an answer that is on its way, but not forever.
+    say(&mut a, "Read the clean up thread.");
+    assert_eq!(hushes(), [true]);
+    let shown = a.talk.line.clone();
+    assert!(!shown.is_empty());
+    for turn in 0..50 {
+        act(&mut a, Msg::TalkFade(turn))
+    }
+    assert_eq!(hushes(), [false]);
+
+    act(&mut a, Msg::HushMusic);
+    say(&mut a, "What needs me?");
+    assert!(hushes().is_empty());
+}
+
+#[test]
+fn music_paused_for_the_voice_can_stay_paused() {
+    let (mut a, _rx) = voice_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.sound = Some(tx);
+    let track = sound::Track {
+        title: "Song".into(),
+        artist: "Band".into(),
+        ..Default::default()
+    };
+    a.set_audio(Arc::new(sound::Snapshot {
+        track: Some(track),
+        hushed: true,
+        ..Default::default()
+    }));
+    let music = |a: &mut App, words: &str| {
+        say(a, words);
+        rx.try_iter()
+            .filter(|c| matches!(c, sound::Command::PlayPause | sound::Command::StayPaused))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        music(&mut a, "Pause the music."),
+        [sound::Command::StayPaused]
+    );
+    assert!(music(&mut a, "Play music.").is_empty());
+    assert_eq!(a.talk.line, "Playing.");
+    assert!(music(&mut a, "What's playing?").is_empty());
+    assert_eq!(a.talk.line, "This is Song by Band.");
 }
 
 #[test]

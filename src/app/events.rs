@@ -386,11 +386,16 @@ impl App {
         }
     }
     fn quit(&mut self) -> Task<Msg> {
-        // Ends the audio worker, which restores a volume lowered for a call.
+        // Ends the audio worker, which puts Spotify back as it was.
         self.sound = None;
         iced::exit()
     }
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
+        let task = self.handle(msg);
+        self.hush_music();
+        task
+    }
+    fn handle(&mut self, msg: Msg) -> Task<Msg> {
         let focus = matches!(
             msg,
             Msg::Native(Native::Scratch | Native::Threads | Native::Settings | Native::Sound)
@@ -419,6 +424,7 @@ impl App {
                 }
             }
             Msg::TalkHeard(id, update) => task = self.talk_heard(id, update),
+            Msg::TalkRead(turn) => self.talk_done(turn),
             Msg::TalkFade(shown) => self.talk_fade(shown),
             Msg::TalkDismiss => self.talk_dismiss(),
             Msg::TalkUnsure(request) => task = self.talk_unsure(request),
@@ -928,6 +934,10 @@ impl App {
             Msg::QuietCalls => {
                 self.settings.quiet_calls = !self.settings.quiet_calls;
                 self.sound_command(sound::Command::QuietCalls(self.settings.quiet_calls));
+                self.save_settings()
+            }
+            Msg::HushMusic => {
+                self.settings.hush_music = !self.settings.hush_music;
                 self.save_settings()
             }
             Msg::AgentIcon(icon) => {

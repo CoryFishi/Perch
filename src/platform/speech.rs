@@ -14,9 +14,11 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::oneshot;
 use windows::Win32::Media::Speech::{
     IEnumSpObjectTokens, ISpObjectToken, ISpObjectTokenCategory, ISpVoice, SPF_ASYNC,
-    SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK, SpObjectToken, SpObjectTokenCategory, SpVoice,
+    SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK, SPRS_DONE, SPVOICESTATUS, SpObjectToken,
+    SpObjectTokenCategory, SpVoice,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
@@ -125,11 +127,14 @@ fn windows_rate(rate: f32) -> i32 {
 }
 
 enum Order {
-    Say(u64, String, Reading),
+    /// The last part is dropped once it has been read or cut off.
+    Say(u64, String, Reading, oneshot::Sender<()>),
     Stop,
     Warm,
     /// From the natural voice, for the request with this number.
     Audio(u64, Vec<i16>),
+    /// That was all the audio.
+    Made(u64),
     /// It couldn't read this much, so a Windows voice does.
     Failed(u64, String, f32),
     Quit,
@@ -158,12 +163,18 @@ impl Speaker {
                 let windows = WindowsVoice::new();
                 let mut engine: Option<Sender<kokoro::Job>> = None;
                 let mut player: Option<Player> = None;
+                let mut reading_out: Option<oneshot::Sender<()>> = None;
+                // The natural voice is still making audio.
+                let mut making = false;
                 loop {
-                    let order = if player.is_some() {
+                    let order = if player.is_some() || reading_out.is_some() {
                         match inbox.recv_timeout(Duration::from_millis(250)) {
                             Err(RecvTimeoutError::Timeout) => {
                                 // Let go of the output once it has gone quiet.
                                 player = player.filter(|p| !p.finished());
+                                if player.is_none() && !making && !windows.speaking() {
+                                    reading_out = None
+                                }
                                 continue;
                             }
                             other => other.unwrap_or(Order::Quit),
@@ -178,20 +189,24 @@ impl Speaker {
                         engine.send(job).is_ok()
                     };
                     match order {
-                        Order::Say(turn, text, reading) => {
+                        Order::Say(turn, text, reading, done) => {
                             player = None;
                             windows.stop();
+                            reading_out = Some(done);
+                            making = natural(&reading.voice).is_some();
                             let rate = reading.rate;
                             if natural(&reading.voice).is_none() {
                                 windows.say(&text, &reading.voice, rate)
                             } else if !ask(kokoro::Job::Say(turn, text.clone(), reading)) {
                                 engine = None;
+                                making = false;
                                 windows.say(&text, "", rate)
                             }
                         }
                         Order::Stop => {
                             player = None;
-                            windows.stop()
+                            windows.stop();
+                            reading_out = None
                         }
                         Order::Warm => {
                             ask(kokoro::Job::Warm);
@@ -205,9 +220,11 @@ impl Speaker {
                             }
                         }
                         Order::Failed(turn, text, rate) if turn == now.load(Ordering::Acquire) => {
+                            making = false;
                             windows.say(&text, "", rate)
                         }
-                        Order::Audio(..) | Order::Failed(..) => {}
+                        Order::Made(turn) if turn == now.load(Ordering::Acquire) => making = false,
+                        Order::Audio(..) | Order::Failed(..) | Order::Made(_) => {}
                         Order::Quit => break,
                     }
                 }
@@ -218,10 +235,13 @@ impl Speaker {
     fn next(&self) -> u64 {
         self.turn.fetch_add(1, Ordering::AcqRel) + 1
     }
-    /// Replaces anything being said.
-    pub fn say(&self, text: &str, reading: Reading) {
-        let order = Order::Say(self.next(), text.into(), reading);
+    /// Replaces anything being said. The result resolves once this has been
+    /// read, cut off or lost.
+    pub fn say(&self, text: &str, reading: Reading) -> oneshot::Receiver<()> {
+        let (done, wait) = oneshot::channel();
+        let order = Order::Say(self.next(), text.into(), reading, done);
         let _ = self.orders.send(order);
+        wait
     }
     pub fn stop(&self) {
         self.next();
@@ -271,6 +291,13 @@ impl WindowsVoice {
             voice.Speak(&HSTRING::from(text), Self::FLAGS, None)
         };
     }
+    fn speaking(&self) -> bool {
+        let Some(voice) = &self.0 else { return false };
+        let mut status = SPVOICESTATUS::default();
+        // SAFETY: the status outlives the call, and no bookmark is wanted.
+        let known = unsafe { voice.GetStatus(&mut status, std::ptr::null_mut()) };
+        known.is_ok() && status.dwRunningState != SPRS_DONE.0 as u32
+    }
     fn stop(&self) {
         if let Some(voice) = &self.0 {
             // SAFETY: no text only purges what is queued.
@@ -298,6 +325,28 @@ mod tests {
         assert_eq!(windows_rate(1.0), 0);
         assert_eq!(windows_rate(3.0), 10);
         assert!(windows_rate(0.85) < 0 && windows_rate(1.4) > windows_rate(1.2));
+    }
+
+    #[test]
+    #[ignore = "reads with the default Windows voice at no volume"]
+    fn windows_speech_reports_its_end() {
+        let _apartment = Apartment::init().unwrap();
+        let voice = WindowsVoice::new();
+        // SAFETY: COM is initialized on this thread.
+        unsafe { voice.0.as_ref().unwrap().SetVolume(0) }.unwrap();
+        let start = std::time::Instant::now();
+        assert!(!voice.speaking());
+        voice.say("One, two, three.", "", 1.0);
+        assert!(voice.speaking());
+        while voice.speaking() {
+            assert!(start.elapsed() < Duration::from_secs(8));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(start.elapsed() > Duration::from_millis(500));
+        voice.say(&"One, two, three. ".repeat(20), "", 1.0);
+        voice.stop();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!voice.speaking());
     }
 
     #[test]

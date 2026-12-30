@@ -26,6 +26,9 @@ impl App {
     pub(super) fn talk_music(&mut self, play: bool) -> Task<Msg> {
         match self.audio.track.as_ref().map(|t| t.playing) {
             None => self.say(NO_SPOTIFY),
+            // It only waits for this to end.
+            Some(_) if self.audio.hushed && play => self.show("Playing."),
+            Some(_) if self.audio.hushed => self.play(sound::Command::StayPaused, "Paused."),
             Some(playing) if playing == play => self.show(if play {
                 "It's already playing."
             } else {
@@ -42,7 +45,7 @@ impl App {
         let Some(track) = &self.audio.track else {
             return self.say(NO_SPOTIFY);
         };
-        let state = if track.playing {
+        let state = if track.playing || self.audio.hushed {
             "This is"
         } else {
             "Paused on"

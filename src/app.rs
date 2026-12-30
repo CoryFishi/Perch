@@ -158,6 +158,9 @@ pub enum Msg {
     Monitor(Option<usize>),
     Chime,
     QuietCalls,
+    HushMusic,
+    /// Reading aloud ended, by number.
+    TalkRead(u64),
     TalkKey,
     /// Whether the talk key is still down.
     TalkCheck,
