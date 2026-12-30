@@ -133,6 +133,7 @@ impl App {
                 }
                 self.alert = None;
                 self.initial_tab = true;
+                return self.talk_offline();
             }
             Event::Progress(message) => self.progress = message,
             Event::List(list, ids) => {
@@ -189,13 +190,17 @@ impl App {
                     return self.fade();
                 }
             }
-            Event::Content(detail) => return self.on_content(detail),
+            Event::Content(detail) => {
+                let task = self.on_content(detail);
+                return Task::batch([task, self.talk_read()]);
+            }
             Event::ContentError(id, reason) => {
                 if self.reading_thread() && id == self.current {
                     self.invalidate_detail();
                     self.error = reason;
                     self.progress.clear();
                 }
+                return self.talk_unread(&id);
             }
             Event::Complete(what) => {
                 if !matches!(what, Outcome::Patch(..) | Outcome::Desktop) {
@@ -227,6 +232,7 @@ impl App {
                     }
                     _ => false,
                 };
+                let mut spoken = Task::none();
                 match what {
                     Outcome::RemoteStarted(created) => {
                         let current = self.clear_sent();
@@ -264,6 +270,7 @@ impl App {
                     }
                     Outcome::Sent(..) => {
                         self.clear_sent();
+                        spoken = self.talk_sent(true);
                     }
                     Outcome::Answered(id) if id == self.current => {
                         self.invalidate_detail();
@@ -290,6 +297,7 @@ impl App {
                 if save_model {
                     self.save_settings();
                 }
+                return spoken;
             }
             Event::PatchError(id, to, error) => {
                 if self.pending_patch.as_ref() == Some(&(id, to)) {
@@ -297,14 +305,23 @@ impl App {
                     self.patch_error = error;
                 }
             }
+            Event::VoiceReady(Err(reason)) if self.listening() => {
+                return self.talk_failed(&reason);
+            }
             Event::VoiceReady(result) => self.voice_ready(result),
-            Event::Transcript(id, result) => return self.transcribed(id, result),
+            Event::Transcript(id, result) => {
+                if let Some(task) = self.talk_transcript(id, &result) {
+                    return task;
+                }
+                return self.transcribed(id, result);
+            }
             Event::Failed(e) => {
                 self.waiting = false;
                 self.sending = None;
                 self.progress.clear();
                 self.error = e;
                 self.review.confirm = None;
+                return self.talk_sent(false);
             }
         }
         Task::none()
@@ -336,6 +353,10 @@ impl App {
                 Task::none()
             }
             Native::Quit => self.quit(),
+            Native::Talk => {
+                self.surface.follow(self.panel != Panel::Compact);
+                self.talk_start()
+            }
             Native::Reposition => {
                 self.surface.invalidate();
                 Task::none()
@@ -370,6 +391,24 @@ impl App {
                 }
             }
             Msg::Native(Native::Toggle) if self.hidden => self.hidden = false,
+            Msg::TalkCheck => {
+                if !window::talk_held() {
+                    self.talk_release()
+                }
+            }
+            Msg::TalkHeard(id, update) => task = self.talk_heard(id, update),
+            Msg::TalkFade(shown) => self.talk_fade(shown),
+            Msg::TalkDismiss => self.talk_dismiss(),
+            Msg::TalkKey => {
+                self.settings.talk = !self.settings.talk;
+                if !self.settings.talk {
+                    self.talk_dismiss()
+                }
+                if !self.demo {
+                    self.surface.talk_key(self.settings.talk)
+                }
+                self.save_settings()
+            }
             Msg::Native(event) => task = self.native(event),
             Msg::Blur
                 if self.capture.is_none()

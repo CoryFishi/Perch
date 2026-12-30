@@ -23,6 +23,7 @@ mod events;
 mod models;
 mod remote;
 mod runtime;
+pub mod talk;
 #[cfg(test)]
 mod tests;
 pub mod voice;
@@ -156,6 +157,12 @@ pub enum Msg {
     Monitor(Option<usize>),
     Chime,
     QuietCalls,
+    TalkKey,
+    /// Whether the talk key is still down.
+    TalkCheck,
+    TalkHeard(u64, perch::platform::mic::Update),
+    TalkFade(u64),
+    TalkDismiss,
     AgentIcon(AgentIcon),
     Shortcut(usize),
     Clear,
@@ -259,6 +266,7 @@ pub struct App {
     /// Reads of chosen or pasted files still in progress.
     pub gathering: usize,
     pub voice: voice::Voice,
+    pub talk: talk::Talk,
     pub waiting: bool,
     pub audio_error: String,
     pub hidden: bool,
@@ -348,7 +356,7 @@ impl App {
     }
     /// A message is showing under the bar.
     pub fn noticed(&self) -> bool {
-        self.alert.is_some() || !self.audio_error.is_empty()
+        self.alert.is_some() || !self.audio_error.is_empty() || !self.talk.line.is_empty()
     }
     fn place(&mut self, focus: bool) {
         let resting =
@@ -360,7 +368,9 @@ impl App {
             w,
             h,
             self.settings.floating,
-            self.hidden || fullscreen && self.panel == Panel::Compact,
+            // Nobody should be recorded without seeing it.
+            self.talk.line.is_empty()
+                && (self.hidden || fullscreen && self.panel == Panel::Compact),
             focus,
         );
     }

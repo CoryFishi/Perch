@@ -445,9 +445,12 @@ pub enum Native {
     Toggle,
     Quit,
     Reposition,
+    /// The talk key went down.
+    Talk,
 }
 const TRAY: u32 = WM_APP + 601;
 const KEY: i32 = 19170;
+const TALK_KEY: i32 = 19171;
 const ICON_ID: u32 = 731;
 const HOOK: usize = 0x5043;
 static PREVIOUS: AtomicUsize = AtomicUsize::new(0);
@@ -470,6 +473,7 @@ fn remember_previous(prior: HWND, own: HWND) {
 static COMMAND: AtomicU32 = AtomicU32::new(0);
 // Separate from COMMAND so a menu choice cannot displace a monitor change.
 static DISPLAYS: AtomicBool = AtomicBool::new(false);
+static TALK: AtomicBool = AtomicBool::new(false);
 static REVEAL: AtomicU32 = AtomicU32::new(0);
 /// One production bar per interactive session. Demo windows are independent.
 pub struct Instance(HANDLE);
@@ -589,6 +593,9 @@ pub(super) fn reposition() {
     DISPLAYS.store(true, Ordering::Release)
 }
 pub fn event() -> Option<Native> {
+    if TALK.swap(false, Ordering::AcqRel) {
+        return Some(Native::Talk);
+    }
     match COMMAND.swap(0, Ordering::AcqRel) {
         1 => Some(Native::Scratch),
         2 => Some(Native::Threads),
@@ -622,6 +629,25 @@ fn set_key(hwnd: HWND, choice: usize) -> bool {
         };
         RegisterHotKey(hwnd, KEY, flags | MOD_NOREPEAT, key) != 0
     }
+}
+
+pub const TALK_NAME: &str = "Ctrl + Alt + V";
+fn set_talk(hwnd: HWND, on: bool) -> bool {
+    // SAFETY: as in `set_key`.
+    unsafe {
+        UnregisterHotKey(hwnd, TALK_KEY);
+        !on || RegisterHotKey(
+            hwnd,
+            TALK_KEY,
+            MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+            u32::from(b'V'),
+        ) != 0
+    }
+}
+/// Windows reports a shortcut's press but not its release.
+pub fn talk_held() -> bool {
+    // SAFETY: reads the state of one key.
+    unsafe { GetAsyncKeyState(i32::from(b'V')) < 0 }
 }
 
 fn tray(hwnd: HWND, add: bool) -> bool {
@@ -806,10 +832,15 @@ unsafe extern "system" fn events(
                 COMMAND.store(1, Ordering::Release);
                 return 0;
             }
+            WM_HOTKEY if w == TALK_KEY as usize => {
+                TALK.store(true, Ordering::Release);
+                return 0;
+            }
             WM_DISPLAYCHANGE => DISPLAYS.store(true, Ordering::Release),
             WM_NCDESTROY => {
                 tray(hwnd, false);
                 UnregisterHotKey(hwnd, KEY);
+                UnregisterHotKey(hwnd, TALK_KEY);
                 RemoveWindowSubclass(hwnd, Some(events), HOOK);
             }
             id if id != 0 && id == REVEAL.load(Ordering::Relaxed) => {
@@ -858,6 +889,7 @@ pub struct Surface {
     last: Option<Frame>,
     hidden: bool,
     pub key_ok: bool,
+    pub talk_ok: bool,
     pub tray_ok: bool,
 }
 
@@ -927,6 +959,11 @@ impl Surface {
     pub fn hotkey(&mut self, choice: usize) {
         if self.watch.own != 0 {
             self.key_ok = set_key(self.watch.own as HWND, choice)
+        }
+    }
+    pub fn talk_key(&mut self, on: bool) {
+        if self.watch.own != 0 {
+            self.talk_ok = set_talk(self.watch.own as HWND, on)
         }
     }
     pub fn watch(&self) -> Watch {

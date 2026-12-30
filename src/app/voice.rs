@@ -30,6 +30,17 @@ pub struct Voice {
     key: Option<DraftKey>,
 }
 
+impl Voice {
+    pub fn idle(&self) -> bool {
+        matches!(self.stage, Stage::Idle)
+    }
+    /// Transcripts are matched to what asked for them.
+    pub(super) fn next_id(&mut self) -> u64 {
+        self.id += 1;
+        self.id
+    }
+}
+
 impl App {
     /// The current dictation, if it belongs to the draft on screen.
     pub fn dictation(&self) -> Option<&Stage> {
@@ -44,7 +55,7 @@ impl App {
     pub fn voice_blocked(&self) -> Option<&'static str> {
         if !self.online {
             Some("Open T3 to dictate")
-        } else if !matches!(self.voice.stage, Stage::Idle) {
+        } else if !self.voice.idle() || self.talking() {
             Some("Still working on another recording")
         } else {
             None

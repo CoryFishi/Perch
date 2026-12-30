@@ -59,6 +59,25 @@ You can attach up to 100 files to a message. T3 accepts pictures up to 10 MB eac
 
 Dictation uses the speech model, language, custom words and microphone order you chose in T3 under **Settings → Voice**. T3 must be running and a model must be installed. Perch adds the words at the cursor and never sends them for you. Opening another thread or closing the panel ends the recording and keeps the words in the draft you spoke them for. If T3 can't transcribe a recording, click **Try again**.
 
+## Voice
+
+Turn on **Voice** in Settings, then hold **Ctrl + Alt + V**, speak and let go. Perch shows its answer under the bar and most answers are read aloud. Hold the key again to interrupt it, or click the line to dismiss it.
+
+| Say | What happens |
+|---|---|
+| “What needs me?”, “What’s running?”, “What finished?” | Names up to three threads. |
+| “Open the README thread” | Opens the thread whose title fits best. |
+| “Read it”, “Read the mixer thread” | Reads the last reply. Code and tables are described. |
+| “Keep going”, “Say that again”, “Stop” | Continues a long reply, repeats or stops. |
+| “Reply, use the second option” | Writes the reply in the thread and reads it back. |
+| “Send it”, “Cancel” | Sends or clears that reply. |
+| “Skip this song”, “Pause the music”, “Play music” | Controls Spotify. |
+| “Close” | Closes the panel. |
+
+“It” means the last thread you talked about, or the one that is open. Nothing is sent until you say send. If the draft changed after Perch read it back, Perch doesn’t send it. A reply to a working thread is queued. Permissions and questions can’t be answered by voice.
+
+The microphone is open only while you hold the key. T3 turns the recording into text with the speech model you chose for dictation, so T3 must be running. Perch matches the words itself and reads answers with your default Windows voice. No agent is involved until you send a reply.
+
 ## Reasoning and permissions
 
 Click the model name in [New thread](screens/scratch.png). In the [model picker](screens/reasoning.png), choose a level under **Reasoning** on the right and a permission mode along the bottom. Click **Done** to return to the draft. On narrow screens, hover over a profile badge to see the full name.
@@ -99,7 +118,7 @@ These examples use simulated projects, profiles, threads, music and devices. [Sc
 - **Auto** can approve actions without prompting you. To review protected actions yourself, choose **Ask first** in the model picker before starting the thread. **Full access** requires an explicit selection and displays a warning in the composer.
 - The app uses T3's own agent accounts and permissions. Real prompts run real work and can incur provider charges. If a send times out, check the thread in T3 before trying again.
 - Review cards use T3's permitted choices. Session and project approvals may affect future actions. Perch displays warnings and checks that the same request and proposed edit are still live before sending a decision. If T3 supplies paths without a patch, the card says so. Secret, sign-in and unsupported requests stay in T3.
-- Perch saves the layout, glass, monitor, shortcut, alert sound, call setting, agent icon and model preferences in `%LOCALAPPDATA%\Perch\settings.json`. Each preference contains only the environment, profile and model identifiers plus an available reasoning option. Unsent text, attachments and recordings are held in memory and lost on exit. T3 stores work you submit. A copy button writes the selected message, code block or diff to your Windows clipboard.
+- Perch saves the layout, glass, monitor, shortcut, alert sound, call setting, voice setting, agent icon and model preferences in `%LOCALAPPDATA%\Perch\settings.json`. Each preference contains only the environment, profile and model identifiers plus an available reasoning option. Unsent text, attachments and recordings are held in memory and lost on exit. T3 stores work you submit. A copy button writes the selected message, code block or diff to your Windows clipboard.
 - An agent chooses the links in its replies. Perch opens only http and https addresses, never launches a linked file and refuses network paths. It has no button to run a code block.
 
 ## Compatibility and recovery

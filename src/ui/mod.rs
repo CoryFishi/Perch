@@ -11,7 +11,7 @@ use iced::{
 use perch::{
     platform::{
         sound::Command,
-        window::{HOTKEYS, Look},
+        window::{HOTKEYS, Look, TALK_NAME},
     },
     t3::{self, Delivery, Organize, Section},
 };
@@ -545,6 +545,24 @@ impl App {
         let mut panel = Column::new().width(Fill);
         if !self.audio_error.is_empty() {
             panel = panel.push(self.notice(&self.audio_error, None))
+        } else if !self.talk.line.is_empty() {
+            let fg = if self.listening() { GREEN } else { LILAC };
+            let button = btn(
+                row![
+                    icon("mic", 15, fg),
+                    container(line(short(&self.talk.line, 72), 12, fg))
+                        .clip(true)
+                        .width(Fill),
+                    icon("close", 14, fg)
+                ]
+                .spacing(9)
+                .align_y(Center),
+                Some(Msg::TalkDismiss),
+                TINT,
+            )
+            .padding([8, 12])
+            .width(Fill);
+            panel = panel.push(container(button).padding([1, 9]).height(38))
         } else if let Some((id, text)) = &self.alert {
             panel = panel.push(self.notice(text, Some(id)))
         }

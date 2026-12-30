@@ -354,6 +354,19 @@ impl App {
         if !self.demo && !self.surface.tray_ok {
             body = body.push(label("Windows could not add the tray icon.", 12, AMBER))
         }
+        body = body
+            .push(toggle("mic", "Voice", p.talk, Msg::TalkKey))
+            .push(
+                container(label(
+                    format!("Hold {TALK_NAME}, speak, then let go"),
+                    12,
+                    MUTED,
+                ))
+                .padding([0, 6]),
+            );
+        if p.talk && !self.demo && !self.surface.talk_ok {
+            body = body.push(label("Another app is using the voice shortcut.", 12, AMBER))
+        }
         let chime = toggle("bell", "Soft alert sound", p.chime, Msg::Chime);
         body = body
             .push(

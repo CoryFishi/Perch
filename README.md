@@ -73,6 +73,7 @@ These use simulated projects, profiles, threads, music and devices. There are [m
 - **Chat.** Read formatted replies with tables and code blocks. Send a follow-up, steer the active turn or queue the next message.
 - **Requests.** Review permissions and proposed edits, or answer an agent's questions. Closing a panel grants nothing.
 - **Models.** Pick a [provider profile](docs/guide.md#provider-profiles), model, reasoning level and permission mode in one place.
+- **Voice.** Hold a key and [ask Perch](docs/guide.md#voice) what needs you, to read a reply aloud, or to send one. Off until you turn it on.
 - **Attachments and dictation.** Attach files or paste pictures, and [dictate](docs/guide.md#attachments-and-dictation) with the speech model you chose in T3.
 
 ### Music and sound

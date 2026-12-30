@@ -62,6 +62,9 @@ impl App {
         self.refresh_monitors();
         self.surface
             .attach(hwnd, self.settings.shortcut, !self.demo);
+        if !self.demo {
+            self.surface.talk_key(self.settings.talk);
+        }
         // A saved demo image has no desktop behind it to blur.
         self.surface.set_glass(match self.capture {
             None => self.settings.look(),
@@ -127,6 +130,9 @@ impl App {
         let mut all = vec![events];
         if self.panel == Panel::Music && playing && self.capture.is_none() {
             all.push(iced::time::every(Duration::from_millis(500)).map(|_| Msg::Tick));
+        }
+        if self.listening() && !self.demo {
+            all.push(iced::time::every(Duration::from_millis(30)).map(|_| Msg::TalkCheck));
         }
         if self.surface.gliding() {
             all.push(iced::time::every(Duration::from_millis(15)).map(|_| Msg::Glide));

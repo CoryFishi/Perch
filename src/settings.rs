@@ -51,6 +51,9 @@ pub struct Settings {
     /// Pause or lower Spotify during calls.
     #[serde(skip_serializing_if = "Clone::clone")]
     pub quiet_calls: bool,
+    /// Hold Ctrl + Alt + V to speak. Off until asked for.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub talk: bool,
     pub agent_icon: AgentIcon,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_model: Option<perch::t3::ModelPreference>,
@@ -72,6 +75,7 @@ impl Default for Settings {
             shortcut: 0,
             chime: true,
             quiet_calls: true,
+            talk: false,
             agent_icon: AgentIcon::default(),
             last_model: None,
             remote_models: Default::default(),

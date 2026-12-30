@@ -1884,3 +1884,191 @@ fn a_tucked_bar_comes_out_for_the_mouse_panels_and_alerts() {
         assert_eq!(a.dimensions(), (462, 46));
     }
 }
+
+fn voice_app() -> (App, std::sync::mpsc::Receiver<t3::Action>) {
+    let mut a = project_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.t3 = Some(tx);
+    (a, rx)
+}
+/// Holds the key, says something and lets go.
+fn say(a: &mut App, text: &str) {
+    act(a, Msg::Native(Native::Talk));
+    assert!(a.listening(), "{text}: {}", a.talk.line);
+    a.talk_release();
+    let id = a.voice.next_id() - 1;
+    act(
+        a,
+        Msg::TalkHeard(id, perch::platform::mic::Update::Done(Ok(Arc::default()))),
+    );
+    act(a, Msg::T3(t3::Event::Transcript(id, Ok(text.to_owned()))));
+}
+fn messages(rx: &std::sync::mpsc::Receiver<t3::Action>) -> Vec<(String, t3::Delivery, String)> {
+    rx.try_iter()
+        .filter_map(|m| match m {
+            t3::Action::Message(id, how, prompt, _) => Some((id, how, prompt.text)),
+            // Nothing spoken may answer a request.
+            t3::Action::Reply(..) => panic!("Answered a request by voice"),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_spoken_reply_is_sent_only_after_send() {
+    let (mut a, rx) = voice_app();
+    say(&mut a, "Open the clean up thread.");
+    assert_eq!((a.panel, a.current.as_str()), (Panel::Thread, "a"));
+    say(&mut a, "Reply: Use the second option.");
+    assert_eq!(a.editor.text().trim(), "Use the second option.");
+    assert!(a.talk.line.contains("Clean up: Use the second option."));
+    assert!(messages(&rx).is_empty());
+    say(&mut a, "Send it.");
+    let sent = messages(&rx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "a");
+    assert!(matches!(sent[0].1, t3::Delivery::Send));
+    assert_eq!(sent[0].2.trim(), "Use the second option.");
+    // The same words can't go twice.
+    say(&mut a, "Send it.");
+    assert!(messages(&rx).is_empty());
+
+    act(&mut a, Msg::T3(t3::Event::Failed("T3 is busy".into())));
+    say(&mut a, "Send it.");
+    assert!(messages(&rx).is_empty());
+}
+
+#[test]
+fn a_spoken_reply_never_sends_other_words_or_replaces_a_draft() {
+    let (mut a, rx) = voice_app();
+    say(&mut a, "Open the clean up thread.");
+    write(&mut a, "typed by hand");
+    say(&mut a, "Reply: something else.");
+    assert_eq!(a.editor.text().trim(), "typed by hand");
+    say(&mut a, "Send it.");
+    say(&mut a, "Cancel.");
+    assert_eq!(a.editor.text().trim(), "typed by hand");
+
+    write(&mut a, "");
+    say(&mut a, "Reply: first version.");
+    write(&mut a, "first version, edited");
+    say(&mut a, "Send it.");
+    assert_eq!(a.editor.text().trim(), "first version, edited");
+
+    // Going to another thread leaves the reply behind.
+    write(&mut a, "");
+    say(&mut a, "Reply: for clean up.");
+    say(&mut a, "Open the email thread.");
+    assert_eq!(a.current, "c");
+    say(&mut a, "Send it.");
+    assert!(messages(&rx).is_empty());
+
+    say(&mut a, "Reply: not this.");
+    say(&mut a, "Never mind.");
+    assert!(a.draft_is_empty());
+    say(&mut a, "Send it.");
+    assert!(messages(&rx).is_empty());
+}
+
+#[test]
+fn a_spoken_reply_to_a_busy_thread_waits_its_turn() {
+    let (mut a, rx) = voice_app();
+    let list = Arc::make_mut(&mut a.list);
+    let thread = Arc::make_mut(list.threads.get_mut("a").unwrap());
+    thread.status = "running".into();
+    say(&mut a, "Open the clean up thread.");
+    say(&mut a, "Reply: then run the tests.");
+    say(&mut a, "Send it.");
+    assert!(messages(&rx).is_empty());
+    assert!(a.talk.line.contains("starting"));
+    let list = Arc::make_mut(&mut a.list);
+    let thread = Arc::make_mut(list.threads.get_mut("a").unwrap());
+    thread.active_run = "run".into();
+    say(&mut a, "Send it.");
+    let sent = messages(&rx);
+    assert!(matches!(&sent[..], [(_, t3::Delivery::Queue(run), _)] if run == "run"));
+}
+
+#[test]
+fn permissions_are_never_answered_by_voice() {
+    let (mut a, rx) = voice_app();
+    say(&mut a, "What needs me?");
+    assert!(a.talk.line.contains("Review needs a permission"));
+    say(&mut a, "Open it.");
+    assert_eq!(a.current, "b");
+    act(&mut a, Msg::T3(t3::Event::Content(sample("b", "Run it?"))));
+    for words in [
+        "Approve it.",
+        "Yes, allow that.",
+        "Yes.",
+        "Send it.",
+        "Deny.",
+    ] {
+        say(&mut a, words);
+        assert!(a.review.confirm.is_none(), "{words}");
+        assert!(a.request().is_some_and(|r| r.active), "{words}");
+    }
+    assert!(messages(&rx).is_empty());
+}
+
+#[test]
+fn a_reply_is_read_once_its_thread_arrives() {
+    let (mut a, _rx) = voice_app();
+    say(&mut a, "Read the clean up thread.");
+    let detail = |id: &str, text: &str| {
+        let messages = vec![t3::Chat::new("assistant", text.into())];
+        let detail = t3::Detail {
+            id: id.into(),
+            messages,
+            ..Default::default()
+        };
+        Msg::T3(t3::Event::Content(Arc::new(detail)))
+    };
+    act(&mut a, detail("c", "Wrong thread."));
+    assert!(!a.talk.line.contains("Wrong"));
+    act(&mut a, detail("a", "All **done**.\n\n```\nlet a = 1;\n```"));
+    assert_eq!(a.talk.line, "All done. There's a code block of one line.");
+    // Later updates aren't read out by themselves.
+    act(&mut a, detail("a", "Something newer."));
+    assert!(a.talk.line.starts_with("All done."));
+
+    let long = "This sentence is here to be read. ".repeat(60);
+    act(&mut a, detail("a", &long));
+    say(&mut a, "Read it.");
+    assert!(a.talk.line.ends_with("Say keep going to hear it."));
+    say(&mut a, "Keep going.");
+    say(&mut a, "Keep going.");
+    say(&mut a, "Keep going.");
+    assert_eq!(a.talk.line, "That was all of it.");
+}
+
+#[test]
+fn voice_and_dictation_keep_out_of_each_others_way() {
+    let (mut a, _rx) = voice_app();
+    act(&mut a, Msg::Native(Native::Scratch));
+    act(&mut a, Msg::Dictate);
+    act(&mut a, Msg::Native(Native::Talk));
+    assert!(a.recording() && !a.listening());
+    act(&mut a, Msg::DropDictation);
+
+    act(&mut a, Msg::Native(Native::Talk));
+    assert!(a.listening() && a.voice_blocked().is_some());
+    act(&mut a, Msg::Dictate);
+    assert!(!a.recording());
+    // Dismissing drops the words, even if they arrive later.
+    a.talk_release();
+    let id = a.voice.next_id() - 1;
+    act(&mut a, Msg::TalkDismiss);
+    let late = t3::Event::Transcript(id, Ok("Open the email thread.".into()));
+    act(&mut a, Msg::T3(late));
+    assert_eq!(a.panel, Panel::Scratch);
+    assert!(a.editor.text().trim().is_empty());
+
+    // Losing T3 while speaking says so, and later notices don't clear it.
+    act(&mut a, Msg::Native(Native::Talk));
+    for _ in 0..2 {
+        act(&mut a, Msg::T3(t3::Event::Offline("offline".into())));
+        assert!(!a.listening());
+        assert!(a.talk.line.starts_with("T3 disconnected."));
+    }
+}
