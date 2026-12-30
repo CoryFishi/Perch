@@ -1,6 +1,16 @@
-# Perch 0.1.0 on Windows 11
+# Perch on Windows 11
 
-Tested locally on December 29, 2026 with Windows 11 x64 build 26300 and T3 Code Nightly 0.1.19-nightly.20261228.6952. The original build used Rust 1.100.1 (MSVC).
+0.1.0 was tested locally on December 29, 2026 with Windows 11 x64 build 26300 and T3 Code Nightly 0.1.19-nightly.20261228.6952. The original build used Rust 1.100.1 (MSVC).
+
+## 0.2.0 download
+
+Checked on December 30, 2026 with Rust 1.101.0 (MSVC).
+
+The [v0.2.0 download](https://github.com/CoryFishi/Perch/releases/tag/v0.2.0) is a separate x64 build of the same source. It includes the Visual C++ runtime and remaps local build paths. The executable is 43,325,952 bytes (41.3 MiB). Most of the growth since 0.1.0 is the pronunciation data for the natural voices. Its SHA-256 is `ec21b32009cf7a0499e13421ed464916f98f7367173d48d51b6552f86218225e`.
+
+- All 230 checks passed: 124 library tests, 73 app tests, nine Windows UI tests, 14 T3 tests, and ten live tests of sound, voice and windows.
+- The UI tests ran the download itself. The library, app, sound and voice tests also ran in the same build configuration, including all six natural voices.
+- The Windows import table showed no external Visual C++ runtime DLL dependency. A search of the executable found no local user paths.
 
 ## Voice
 
@@ -95,7 +105,7 @@ The full run passed **81 tests**. The 64 library checks include Windows hardware
 
 The packaged executable passed all three native tests separately. Each launch checked that its bytes matched the release build. The package is a portable, unsigned Windows executable. It adds no startup entry.
 
-## Public Windows download
+## 0.1.0 public Windows download
 
 The [v0.1.0 download](https://github.com/CoryFishi/Perch/releases/tag/v0.1.0) is a separate x64 build of the same Rust source. It includes the Visual C++ runtime and remaps local build paths. The executable is 10,097,152 bytes (9.63 MiB). Its SHA-256 is `78d519e5c3e50fb628049b2caf3146de3a4dc9b826ac9b05054eb3cfbb1156b3`.
 
