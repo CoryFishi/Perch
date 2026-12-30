@@ -2,6 +2,14 @@
 
 Tested locally on December 29, 2026 with Windows 11 x64 build 26300 and T3 Code Nightly 0.1.19-nightly.20261228.6952. The original build used Rust 1.100.1 (MSVC).
 
+## Voice
+
+Checked on December 30, 2026.
+
+- Voice commands were tried with a real microphone, answered by the default Windows voice.
+- The three files for the natural voices were downloaded and matched their hashes. All six voices made audio from a test sentence. The player was tested with silence.
+- How the natural voices sound through Perch, and a PC without the Visual C++ runtime, were not tested.
+
 ## Music during calls
 
 Checked with real calls on December 30, 2026, using the debug build.

@@ -54,6 +54,9 @@ pub struct Settings {
     /// Hold Ctrl + Alt + V to speak. Off until asked for.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub talk: bool,
+    /// Who reads answers aloud. Empty for the Windows default.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub speaker: String,
     pub agent_icon: AgentIcon,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_model: Option<perch::t3::ModelPreference>,
@@ -76,6 +79,7 @@ impl Default for Settings {
             chime: true,
             quiet_calls: true,
             talk: false,
+            speaker: String::new(),
             agent_icon: AgentIcon::default(),
             last_model: None,
             remote_models: Default::default(),
@@ -103,16 +107,18 @@ impl Settings {
         self.glass = look != Look::Solid;
         self.liquid = look == Look::Liquid;
     }
-    fn path() -> io::Result<PathBuf> {
+    pub fn folder() -> io::Result<PathBuf> {
         if let Some(dir) = std::env::var_os("PERCH_CONFIG_DIR").filter(|p| !p.is_empty()) {
-            return Ok(PathBuf::from(dir).join("settings.json"));
+            return Ok(PathBuf::from(dir));
         }
         Ok(PathBuf::from(
             std::env::var_os("LOCALAPPDATA")
                 .ok_or_else(|| io::Error::other("Missing local app data"))?,
         )
-        .join("Perch")
-        .join("settings.json"))
+        .join("Perch"))
+    }
+    fn path() -> io::Result<PathBuf> {
+        Ok(Self::folder()?.join("settings.json"))
     }
     fn decode(data: &[u8]) -> Self {
         let mut p: Self = serde_json::from_slice(data).unwrap_or_default();

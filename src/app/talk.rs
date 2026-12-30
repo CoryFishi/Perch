@@ -4,7 +4,7 @@ use iced::futures::channel::mpsc;
 use perch::{
     platform::{
         mic::{self, Recording, Update},
-        speech::Speaker,
+        speech::{self, Speaker, download},
     },
     spoken::{self, Request},
 };
@@ -43,6 +43,20 @@ pub struct Talk {
     /// A reply waiting for "send", exactly as it was read back.
     draft: Option<(String, String)>,
     sending: bool,
+    /// Installed in Windows, once the picker has been opened.
+    pub voices: Vec<speech::Voice>,
+    /// Whether the natural voices are here.
+    pub natural: bool,
+    pub download: Option<Fetching>,
+    pub download_error: String,
+}
+
+pub struct Fetching {
+    /// Dropping it cancels.
+    _handle: download::Download,
+    pub percent: u8,
+    /// Used once it's here.
+    pub voice: String,
 }
 
 impl App {
@@ -63,6 +77,12 @@ impl App {
         }
         if !self.online {
             return self.say("T3 is offline. Open it to use voice.");
+        }
+        if speech::natural(&self.settings.speaker).is_some()
+            && let Some(speaker) = self.speaker()
+        {
+            // It loads while the person is still talking.
+            speaker.warm()
         }
         let id = self.voice.next_id();
         self.talk.id = id;
@@ -182,10 +202,110 @@ impl App {
 
     fn say(&mut self, text: &str) -> Task<Msg> {
         self.talk.said = text.into();
-        if !self.demo {
-            self.talk.speaker.get_or_insert_default().say(text)
-        }
+        self.speak(text);
         self.show(text)
+    }
+
+    fn speaker(&mut self) -> Option<&Speaker> {
+        if self.demo {
+            return None;
+        }
+        Some(
+            self.talk
+                .speaker
+                .get_or_insert_with(|| Speaker::new(Self::voice_folder())),
+        )
+    }
+
+    fn speak(&mut self, text: &str) {
+        let voice = self.settings.speaker.clone();
+        if let Some(speaker) = self.speaker() {
+            speaker.say(text, &voice)
+        }
+    }
+
+    fn voice_folder() -> std::path::PathBuf {
+        Settings::folder()
+            .unwrap_or_default()
+            .join(download::FOLDER)
+    }
+
+    /// The name shown in Settings.
+    pub fn speaker_name(&self) -> String {
+        let id = &self.settings.speaker;
+        if id.is_empty() {
+            return "Windows default".into();
+        }
+        if let Some(name) = speech::natural(id) {
+            return name.into();
+        }
+        let known = self.talk.voices.iter().find(|v| v.id == *id);
+        known.map_or_else(|| "Windows voice".into(), |v| v.name.clone())
+    }
+
+    pub(super) fn load_voices(&mut self) {
+        self.talk.download_error.clear();
+        if !self.demo {
+            self.talk.voices = speech::installed();
+            self.talk.natural = download::ready(&Self::voice_folder());
+        }
+    }
+
+    pub(super) fn choose_speaker(&mut self, id: String) -> Task<Msg> {
+        self.talk.download_error.clear();
+        if speech::natural(&id).is_none() || self.talk.natural {
+            self.talk.download = None;
+            self.use_speaker(id);
+            return Task::none();
+        }
+        // The last one picked is used when the download ends.
+        if let Some(fetching) = &mut self.talk.download {
+            fetching.voice = id;
+            return Task::none();
+        }
+        let (handle, task) = if self.demo {
+            (download::Download::simulated(), Task::none())
+        } else {
+            let (tx, rx) = mpsc::unbounded();
+            let handle = download::start(Self::voice_folder(), move |update| {
+                let _ = tx.unbounded_send(update);
+            });
+            (handle, Task::run(rx, Msg::VoiceFiles))
+        };
+        self.talk.download = Some(Fetching {
+            _handle: handle,
+            percent: 0,
+            voice: id,
+        });
+        task
+    }
+
+    pub(super) fn voice_files(&mut self, update: download::Update) {
+        // Nothing more is wanted from a cancelled one.
+        let Some(fetching) = &mut self.talk.download else {
+            return;
+        };
+        match update {
+            download::Update::Percent(percent) => fetching.percent = percent,
+            download::Update::Done(result) => {
+                let voice = std::mem::take(&mut fetching.voice);
+                self.talk.download = None;
+                match result {
+                    Ok(()) => {
+                        self.talk.natural = true;
+                        self.use_speaker(voice)
+                    }
+                    Err(reason) => self.talk.download_error = reason,
+                }
+            }
+        }
+    }
+
+    /// Saves the choice and lets it introduce itself.
+    fn use_speaker(&mut self, id: String) {
+        self.settings.speaker = id;
+        self.save_settings();
+        self.speak("This is how I'll read to you. Two threads are waiting.")
     }
 
     fn title(&self, id: &str) -> String {

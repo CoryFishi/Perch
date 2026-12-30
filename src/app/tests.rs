@@ -2072,3 +2072,43 @@ fn voice_and_dictation_keep_out_of_each_others_way() {
         assert!(a.talk.line.starts_with("T3 disconnected."));
     }
 }
+
+#[test]
+fn a_natural_voice_is_used_only_once_it_is_here() {
+    use perch::platform::speech::download::Update;
+    let mut a = test_app();
+    let files = |u| Msg::VoiceFiles(u);
+    act(&mut a, Msg::Speaker("Zira".into()));
+    assert_eq!(a.settings.speaker, "Zira");
+
+    act(&mut a, Msg::Speaker("af_heart".into()));
+    act(&mut a, files(Update::Percent(40)));
+    assert_eq!(a.talk.download.as_ref().map(|d| d.percent), Some(40));
+    assert_eq!(a.settings.speaker, "Zira");
+    act(&mut a, files(Update::Done(Err("No room".into()))));
+    assert!(a.talk.download.is_none());
+    assert_eq!(a.talk.download_error, "No room");
+    assert_eq!(a.settings.speaker, "Zira");
+
+    // Cancelling, or going back to a Windows voice, drops a late finish.
+    act(&mut a, Msg::Speaker("af_heart".into()));
+    assert!(a.talk.download_error.is_empty());
+    act(&mut a, Msg::CancelVoices);
+    act(&mut a, files(Update::Done(Ok(()))));
+    act(&mut a, Msg::Speaker("af_heart".into()));
+    act(&mut a, Msg::Speaker("".into()));
+    act(&mut a, files(Update::Done(Ok(()))));
+    assert_eq!(a.settings.speaker, "");
+
+    // Changing your mind mid-download doesn't start another.
+    act(&mut a, Msg::Speaker("af_heart".into()));
+    act(&mut a, files(Update::Percent(70)));
+    act(&mut a, Msg::Speaker("bm_george".into()));
+    assert_eq!(a.talk.download.as_ref().map(|d| d.percent), Some(70));
+    act(&mut a, files(Update::Done(Ok(()))));
+    assert_eq!(a.settings.speaker, "bm_george");
+    assert_eq!(a.speaker_name(), "George");
+    act(&mut a, Msg::Speaker("af_heart".into()));
+    assert!(a.talk.download.is_none());
+    assert_eq!(a.speaker_name(), "Heart");
+}

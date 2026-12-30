@@ -854,6 +854,7 @@ fn native_rendered_panels() {
         ("music", 486, 350),
         ("float-music", 486, 350),
         ("settings", 476, 604),
+        ("voices", 476, 604),
     ] {
         let path = format!("target/test-perch-{scene}.png");
         let before = std::fs::metadata(&path).and_then(|m| m.modified()).ok();

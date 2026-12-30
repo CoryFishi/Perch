@@ -465,10 +465,22 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
         "music" => app.panel = Panel::Music,
         "sliver" => app.settings.tuck = Tuck::Sliver,
         "tab" => app.settings.tuck = Tuck::Tab,
-        "settings" | "agents" => {
+        "settings" | "agents" | "voices" => {
             app.panel = Panel::Settings;
             if scene == "agents" {
                 app.picker = Some(Picker::Agent);
+            }
+            if scene == "voices" {
+                app.picker = Some(Picker::Speaker);
+                app.talk.natural = true;
+                app.settings.speaker = "af_heart".into();
+                app.talk.voices = ["David", "Mark", "Zira"]
+                    .map(|name| perch::platform::speech::Voice {
+                        id: name.into(),
+                        name: name.into(),
+                        detail: "English (United States)".into(),
+                    })
+                    .into();
             }
         }
         "alert" => app.alert = Some(("0".into(), "Approval  ·  Fix sync retries".into())),

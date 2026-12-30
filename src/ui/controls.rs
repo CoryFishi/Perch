@@ -155,6 +155,57 @@ impl App {
             .height(Fill)
             .into()
     }
+    fn speaker_picker(&self) -> El<'_> {
+        let talk = &self.talk;
+        let chosen = &self.settings.speaker;
+        let choice = |id: &str, name: &str, detail: &str| {
+            option(name, detail, chosen == id, Msg::Speaker(id.into()))
+        };
+        let mut list = column![subheading("Natural")].spacing(6);
+        if let Some(fetching) = &talk.download {
+            let name = speech::natural(&fetching.voice).unwrap_or_default();
+            list = list.push(
+                row![
+                    label(
+                        format!("Downloading for {name}: {}%", fetching.percent),
+                        12,
+                        LILAC
+                    ),
+                    space(),
+                    chip("Cancel", Msg::CancelVoices, PLATE, SOFT)
+                ]
+                .padding([0, 6])
+                .align_y(Center),
+            )
+        } else if !talk.natural {
+            let note = format!(
+                "Choosing one downloads all six ({})",
+                speech::download::SIZE
+            );
+            list = list.push(container(label(note, 12, MUTED)).padding([0, 6]))
+        }
+        if !talk.download_error.is_empty() {
+            list =
+                list.push(container(label(talk.download_error.clone(), 12, AMBER)).padding([0, 6]))
+        }
+        for (id, name, detail) in speech::NATURAL {
+            list = list.push(choice(id, name, detail))
+        }
+        list = list.push(rule()).push(subheading("Windows")).push(choice(
+            "",
+            "Windows default",
+            "Set in Windows speech settings",
+        ));
+        for voice in &talk.voices {
+            list = list.push(choice(&voice.id, &voice.name, &voice.detail))
+        }
+        let view = column![
+            header("Reads with", Msg::Picker(None), None),
+            scroll(list, "voices")
+        ]
+        .spacing(10);
+        container(view).padding(16).width(Fill).height(Fill).into()
+    }
     pub(super) fn preferences(&self) -> El<'_> {
         let p = &self.settings;
         if self.picker == Some(Picker::Agent) {
@@ -185,6 +236,9 @@ impl App {
             ]
             .spacing(10);
             return container(view).padding(16).width(Fill).height(Fill).into();
+        }
+        if self.picker == Some(Picker::Speaker) {
+            return self.speaker_picker();
         }
         let title = header(
             "Settings",
@@ -367,6 +421,23 @@ impl App {
         if p.talk && !self.demo && !self.surface.talk_ok {
             body = body.push(label("Another app is using the voice shortcut.", 12, AMBER))
         }
+        body = body.push(
+            btn(
+                row![
+                    icon("vol", 17, SOFT),
+                    strong("Reads with", 13, INK),
+                    space(),
+                    label(self.speaker_name(), 12, LILAC),
+                    icon("next", 15, MUTED)
+                ]
+                .spacing(9)
+                .align_y(Center),
+                Some(Msg::Picker(Some(Picker::Speaker))),
+                TRANSPARENT,
+            )
+            .padding([7, 6])
+            .width(Fill),
+        );
         let chime = toggle("bell", "Soft alert sound", p.chime, Msg::Chime);
         body = body
             .push(

@@ -76,7 +76,9 @@ Turn on **Voice** in Settings, then hold **Ctrl + Alt + V**, speak and let go. P
 
 “It” means the last thread you talked about, or the one that is open. Nothing is sent until you say send. If the draft changed after Perch read it back, Perch doesn’t send it. A reply to a working thread is queued. Permissions and questions can’t be answered by voice.
 
-The microphone is open only while you hold the key. T3 turns the recording into text with the speech model you chose for dictation, so T3 must be running. Perch matches the words itself and reads answers with your default Windows voice. No agent is involved until you send a reply.
+The microphone is open only while you hold the key. T3 turns the recording into text with the speech model you chose for dictation, so T3 must be running. Perch matches the words itself. No agent is involved until you send a reply.
+
+Under **Reads with** in Settings, [choose who reads](screens/voices.png). Windows voices work straight away. The six natural voices sound less robotic. Choosing one downloads 137 MB from GitHub and the Python package site, once, into `%LOCALAPPDATA%\Perch\voices`. They then run on your PC and nothing you hear is sent anywhere. If one can’t start, Perch uses the default Windows voice. To remove them, quit Perch and delete that folder.
 
 ## Reasoning and permissions
 
@@ -118,7 +120,7 @@ These examples use simulated projects, profiles, threads, music and devices. [Sc
 - **Auto** can approve actions without prompting you. To review protected actions yourself, choose **Ask first** in the model picker before starting the thread. **Full access** requires an explicit selection and displays a warning in the composer.
 - The app uses T3's own agent accounts and permissions. Real prompts run real work and can incur provider charges. If a send times out, check the thread in T3 before trying again.
 - Review cards use T3's permitted choices. Session and project approvals may affect future actions. Perch displays warnings and checks that the same request and proposed edit are still live before sending a decision. If T3 supplies paths without a patch, the card says so. Secret, sign-in and unsupported requests stay in T3.
-- Perch saves the layout, glass, monitor, shortcut, alert sound, call setting, voice setting, agent icon and model preferences in `%LOCALAPPDATA%\Perch\settings.json`. Each preference contains only the environment, profile and model identifiers plus an available reasoning option. Unsent text, attachments and recordings are held in memory and lost on exit. T3 stores work you submit. A copy button writes the selected message, code block or diff to your Windows clipboard.
+- Perch saves the layout, glass, monitor, shortcut, alert sound, call setting, voice settings, agent icon and model preferences in `%LOCALAPPDATA%\Perch\settings.json`. Each preference contains only the environment, profile and model identifiers plus an available reasoning option. Unsent text, attachments and recordings are held in memory and lost on exit. T3 stores work you submit. A copy button writes the selected message, code block or diff to your Windows clipboard.
 - An agent chooses the links in its replies. Perch opens only http and https addresses, never launches a linked file and refuses network paths. It has no button to run a code block.
 
 ## Compatibility and recovery

@@ -68,6 +68,7 @@ pub enum Picker {
     Agent,
     Shortcut,
     Monitor,
+    Speaker,
 }
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum ModelScope {
@@ -163,6 +164,10 @@ pub enum Msg {
     TalkHeard(u64, perch::platform::mic::Update),
     TalkFade(u64),
     TalkDismiss,
+    /// A voice to read with, by its id.
+    Speaker(String),
+    VoiceFiles(perch::platform::speech::download::Update),
+    CancelVoices,
     AgentIcon(AgentIcon),
     Shortcut(usize),
     Clear,

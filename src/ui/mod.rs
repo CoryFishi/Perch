@@ -11,6 +11,7 @@ use iced::{
 use perch::{
     platform::{
         sound::Command,
+        speech,
         window::{HOTKEYS, Look, TALK_NAME},
     },
     t3::{self, Delivery, Organize, Section},

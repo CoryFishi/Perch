@@ -399,6 +399,9 @@ impl App {
             Msg::TalkHeard(id, update) => task = self.talk_heard(id, update),
             Msg::TalkFade(shown) => self.talk_fade(shown),
             Msg::TalkDismiss => self.talk_dismiss(),
+            Msg::Speaker(id) => task = self.choose_speaker(id),
+            Msg::VoiceFiles(update) => self.voice_files(update),
+            Msg::CancelVoices => self.talk.download = None,
             Msg::TalkKey => {
                 self.settings.talk = !self.settings.talk;
                 if !self.settings.talk {
@@ -658,6 +661,9 @@ impl App {
                 self.project_query.clear();
                 self.filter.clear();
                 self.picker = picker;
+                if picker == Some(Picker::Speaker) {
+                    self.load_voices();
+                }
                 if picker == Some(Picker::Environment) && self.online && !self.waiting {
                     self.dispatch(Action::RefreshEnvironments);
                 }
