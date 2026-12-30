@@ -66,6 +66,8 @@ impl App {
             None => self.settings.look(),
             Some(_) => window::Look::Solid,
         });
+        self.surface.animate = self.capture.is_none() && window::animations_enabled();
+        let mut hover = window::Hover::default();
         let mut display = self.surface.display;
         let mut other_app = true;
         let watch = self.surface.watch();
@@ -82,6 +84,9 @@ impl App {
                     let was = std::mem::replace(&mut other_app, window::other_foreground(hwnd));
                     if other_app && !was {
                         let _ = tx.unbounded_send(Msg::Blur);
+                    }
+                    if let Some(over) = hover.poll(&watch) {
+                        let _ = tx.unbounded_send(Msg::Hover(over));
                     }
                     let next = watch.display();
                     if next != display {
@@ -118,12 +123,14 @@ impl App {
             _ => None,
         });
         let playing = self.audio.track.as_ref().is_some_and(|t| t.playing);
+        let mut all = vec![events];
         if self.panel == Panel::Music && playing && self.capture.is_none() {
-            let clock = iced::time::every(Duration::from_millis(500)).map(|_| Msg::Tick);
-            Subscription::batch([events, clock])
-        } else {
-            events
+            all.push(iced::time::every(Duration::from_millis(500)).map(|_| Msg::Tick));
         }
+        if self.surface.gliding() {
+            all.push(iced::time::every(Duration::from_millis(15)).map(|_| Msg::Glide));
+        }
+        Subscription::batch(all)
     }
     pub(super) fn screenshot(&self) -> Task<Msg> {
         if self.demo

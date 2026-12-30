@@ -25,6 +25,16 @@ impl AgentIcon {
     }
 }
 
+/// What stays on screen while the bar is tucked away.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tuck {
+    #[default]
+    Off,
+    Sliver,
+    Tab,
+}
+
 /// The name is kept so Settings can show which monitor is missing.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -47,6 +57,8 @@ pub struct Settings {
     /// Only counts while glass is on. Apart so older copies can read the file.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub liquid: bool,
+    #[serde(skip_serializing_if = "Tuck::is_off")]
+    pub tuck: Tuck,
     /// Follows the mouse when empty.
     pub monitor: Option<Pin>,
 }
@@ -61,8 +73,14 @@ impl Default for Settings {
             remote_models: Default::default(),
             glass: true,
             liquid: false,
+            tuck: Tuck::Off,
             monitor: None,
         }
+    }
+}
+impl Tuck {
+    fn is_off(&self) -> bool {
+        *self == Self::Off
     }
 }
 impl Settings {
@@ -137,6 +155,18 @@ mod tests {
         for (key, value) in old.as_object().unwrap() {
             assert_eq!(&saved[key], value, "{key}");
         }
+    }
+    #[test]
+    fn tuck_choice_round_trips_and_older_files_keep_the_bar_out() {
+        for tuck in [Tuck::Off, Tuck::Sliver, Tuck::Tab] {
+            let p = Settings {
+                tuck,
+                ..Settings::default()
+            };
+            let saved = Settings::decode(&serde_json::to_vec(&p).unwrap());
+            assert_eq!(saved.tuck, tuck);
+        }
+        assert_eq!(Settings::decode(br#"{"floating":true}"#).tuck, Tuck::Off);
     }
     #[test]
     fn every_glass_choice_round_trips_and_older_files_keep_theirs() {

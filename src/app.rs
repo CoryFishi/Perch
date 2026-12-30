@@ -1,4 +1,4 @@
-use crate::settings::{AgentIcon, Settings};
+use crate::settings::{AgentIcon, Settings, Tuck};
 use iced::{
     Task,
     widget::{operation, text_editor},
@@ -82,6 +82,10 @@ pub enum Msg {
     Display(window::Display),
     Native(Native),
     Blur,
+    /// The mouse settled on the bar, or left it.
+    Hover(bool),
+    /// One frame of the bar sliding out or away.
+    Glide,
     Back,
     Close,
     Quit,
@@ -147,6 +151,7 @@ pub enum Msg {
     Tick,
     Floating(bool),
     Glass(window::Look),
+    Tuck(Tuck),
     /// Index in `App::monitors`, or follow the mouse.
     Monitor(Option<usize>),
     Chime,
@@ -256,6 +261,7 @@ pub struct App {
     pub waiting: bool,
     pub audio_error: String,
     pub hidden: bool,
+    hovered: bool,
     pub capture: Option<std::path::PathBuf>,
     pub window: Option<iced::window::Id>,
     pub t3: Option<Sender<t3::Action>>,
@@ -309,15 +315,20 @@ impl App {
             return if self.split() { (976, 626) } else { (678, 510) };
         }
         match self.panel {
-            Panel::Compact => (
-                462,
-                if self.alert.is_some() || !self.audio_error.is_empty() {
-                    84
-                } else {
-                    46
-                },
-            ),
-            Panel::Settings => (476, 564),
+            Panel::Compact if self.noticed() => (462, 84),
+            Panel::Compact => {
+                let (w, h) = match self.settings.tuck {
+                    Tuck::Off => (462, 46),
+                    Tuck::Sliver => (462, 6),
+                    Tuck::Tab => (104, 18),
+                };
+                let part = |open: u32, away: u32| {
+                    let (open, away) = (open as f32, away as f32);
+                    (open + (away - open) * self.surface.tucked).round() as u32
+                };
+                (part(462, w), part(46, h))
+            }
+            Panel::Settings => (476, 604),
             Panel::Mixer => (486, 514),
             Panel::Music => (486, 350),
             Panel::Scratch if !self.split() => (502, if self.picker.is_some() { 510 } else { 428 }),
@@ -334,7 +345,14 @@ impl App {
         let pinned = self.pinned().cloned();
         self.surface.pin(pinned.as_ref());
     }
+    /// A message is showing under the bar.
+    pub fn noticed(&self) -> bool {
+        self.alert.is_some() || !self.audio_error.is_empty()
+    }
     fn place(&mut self, focus: bool) {
+        let resting =
+            self.settings.tuck != Tuck::Off && self.panel == Panel::Compact && !self.noticed();
+        self.surface.tuck(resting && !self.hovered, !resting);
         let (w, h) = self.dimensions();
         let fullscreen = self.surface.display.is_some_and(|d| d.fullscreen);
         self.surface.place(

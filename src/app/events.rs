@@ -377,6 +377,9 @@ impl App {
                 self.surface.follow(false);
             }
             Msg::Blur => {}
+            Msg::Hover(over) => self.hovered = over,
+            // Placing the bar below moves it along.
+            Msg::Glide => {}
             Msg::Close => self.goto(Panel::Compact),
             Msg::Back if self.recording() => {
                 self.drop_dictation();
@@ -842,6 +845,10 @@ impl App {
             Msg::Glass(look) => {
                 self.settings.set_look(look);
                 self.surface.set_glass(look);
+                self.save_settings()
+            }
+            Msg::Tuck(tuck) => {
+                self.settings.tuck = tuck;
                 self.save_settings()
             }
             Msg::Monitor(index) => {

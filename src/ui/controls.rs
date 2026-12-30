@@ -280,6 +280,27 @@ impl App {
                 MUTED,
             ))
         }
+        let tucks = [
+            (Tuck::Off, "Off"),
+            (Tuck::Sliver, "Sliver"),
+            (Tuck::Tab, "Status tab"),
+        ]
+        .map(|(tuck, name)| {
+            let (bg, fg) = if p.tuck == tuck {
+                (TINT, LILAC)
+            } else {
+                (TRANSPARENT, SOFT)
+            };
+            chip(name, Msg::Tuck(tuck), bg, fg)
+        });
+        let tuck = row![
+            icon("up", 17, SOFT),
+            strong("Tuck away", 13, INK),
+            space(),
+            Row::with_children(tucks).spacing(3)
+        ]
+        .spacing(9)
+        .align_y(Center);
         let mut body = column![
             subheading("Bar layout"),
             row![
@@ -289,6 +310,7 @@ impl App {
             .spacing(9),
             self.agent_setting(),
             glass,
+            container(tuck).padding([1, 6]),
             btn(
                 row![
                     icon("pin", 18, SOFT),

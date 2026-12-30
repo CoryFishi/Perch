@@ -1825,3 +1825,27 @@ fn the_text_box_keeps_the_keyboard_when_things_around_it_change() {
         assert_eq!(id, Id::new("composer"), "{what}");
     }
 }
+#[test]
+fn a_tucked_bar_comes_out_for_the_mouse_panels_and_alerts() {
+    for (tuck, away) in [(Tuck::Sliver, (462, 6)), (Tuck::Tab, (104, 18))] {
+        let mut a = test_app();
+        act(&mut a, Msg::Tuck(tuck));
+        assert_eq!(a.dimensions(), away);
+        act(&mut a, Msg::Hover(true));
+        assert_eq!(a.dimensions(), (462, 46));
+        act(&mut a, Msg::Hover(false));
+        assert_eq!(a.dimensions(), away);
+        // The shortcut works without the mouse, and closing tucks it again.
+        act(&mut a, Msg::Native(Native::Scratch));
+        assert_eq!(a.dimensions(), (502, 428));
+        act(&mut a, Msg::Close);
+        assert_eq!(a.dimensions(), away);
+        a.alert = Some(("t".into(), "Complete".into()));
+        act(&mut a, Msg::Glide);
+        assert_eq!(a.dimensions(), (462, 84));
+        act(&mut a, Msg::Clear);
+        assert_eq!(a.dimensions(), away);
+        act(&mut a, Msg::Tuck(Tuck::Off));
+        assert_eq!(a.dimensions(), (462, 46));
+    }
+}

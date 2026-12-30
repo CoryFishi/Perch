@@ -44,9 +44,10 @@ impl Display {
 use std::{
     ptr::{null, null_mut},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 use windows_sys::{
     Win32::{
@@ -84,8 +85,60 @@ pub fn other_foreground(own: usize) -> bool {
 pub struct Watch {
     own: usize,
     pin: Arc<AtomicUsize>,
+    /// Left, top, right and bottom of where the mouse counts as on the bar.
+    zone: Arc<Mutex<Option<[i32; 4]>>>,
+}
+/// Where `--virtual-pointer` last put the mouse, in screen pixels.
+static VIRTUAL: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+/// Ignores a mouse that only brushes past, in either direction.
+#[derive(Debug, Default)]
+pub struct Hover {
+    over: bool,
+    polls: u8,
+}
+impl Hover {
+    /// Call at a steady pace. Returns the new state once it has settled.
+    pub fn poll(&mut self, watch: &Watch) -> Option<bool> {
+        self.settle(watch.hovered(self.over))
+    }
+    fn settle(&mut self, inside: bool) -> Option<bool> {
+        if inside == self.over {
+            self.polls = 0;
+            return None;
+        }
+        self.polls += 1;
+        if self.polls < if self.over { 4 } else { 2 } {
+            return None;
+        }
+        *self = Self {
+            over: inside,
+            polls: 0,
+        };
+        Some(inside)
+    }
 }
 impl Watch {
+    fn hovered(&self, already: bool) -> bool {
+        let Some([left, top, right, bottom]) = *self.zone.lock().unwrap() else {
+            return false;
+        };
+        let (x, y) = if let Some(at) = *VIRTUAL.lock().unwrap() {
+            at
+        } else {
+            let mut pt = POINT::default();
+            // SAFETY: reads the pointer and button state into local values.
+            unsafe {
+                // Dragging a window to the top edge should not open the bar.
+                let dragging = !already && GetAsyncKeyState(VK_LBUTTON.into()) < 0;
+                if dragging || GetCursorPos(&mut pt) == 0 {
+                    return false;
+                }
+            }
+            (pt.x, pt.y)
+        };
+        (left..right).contains(&x) && (top..bottom).contains(&y)
+    }
     /// The pinned monitor, or the one under the mouse. The pointer is
     /// unreadable on a locked or inactive desktop, so the active app decides.
     pub fn display(&self) -> Option<Display> {
@@ -342,6 +395,15 @@ pub fn monitors() -> Vec<Monitor> {
 }
 
 /// The Transparency effects switch in Windows Settings.
+/// Animation effects in Windows Settings.
+pub fn animations_enabled() -> bool {
+    let mut on = 1i32;
+    // SAFETY: Windows writes one BOOL. A failed read leaves the default.
+    unsafe {
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&raw mut on).cast(), 0);
+    }
+    on != 0
+}
 fn transparency_enabled() -> bool {
     let mut value = 1u32;
     let mut size = size_of::<u32>() as u32;
@@ -667,6 +729,16 @@ unsafe extern "system" fn test_pointer(
     if msg == 0x02a3 {
         return 0;
     } // WM_MOUSELEAVE
+    if msg == WM_MOUSEMOVE {
+        let mut at = POINT {
+            x: (l & 0xffff) as i16 as i32,
+            y: ((l >> 16) & 0xffff) as i16 as i32,
+        };
+        // SAFETY: converts a local point for the window receiving the message.
+        if unsafe { ClientToScreen(hwnd, &mut at) } != 0 {
+            *VIRTUAL.lock().unwrap() = Some((at.x, at.y));
+        }
+    }
     // SAFETY: forwards untouched window arguments to the next procedure.
     unsafe { DefSubclassProc(hwnd, msg, w, l) }
 }
@@ -691,6 +763,13 @@ unsafe extern "system" fn frameless(
             WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => 0,
             // Winit still needs the activation. -1 asks for no frame repaint.
             WM_NCACTIVATE => DefSubclassProc(hwnd, msg, w, -1),
+            // Windows keeps room for a title bar, which is wider and taller
+            // than the bar is while tucked away.
+            WM_GETMINMAXINFO => {
+                let result = DefSubclassProc(hwnd, msg, w, l);
+                (*(l as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 1, y: 1 };
+                result
+            }
             WM_NCDESTROY => {
                 RemoveWindowSubclass(hwnd, Some(frameless), HOOK + 2);
                 DefSubclassProc(hwnd, msg, w, l)
@@ -754,8 +833,21 @@ pub enum Look {
     Blur,
     Liquid,
 }
+/// How long the bar takes to slide out or away.
+const GLIDE: Duration = Duration::from_millis(140);
+#[derive(Debug)]
+struct Glide {
+    start: Instant,
+    from: f32,
+    to: f32,
+}
 #[derive(Debug, Default)]
 pub struct Surface {
+    /// 0 is the whole bar, 1 is only the part left showing.
+    pub tucked: f32,
+    glide: Option<Glide>,
+    /// Follows Animation effects in Windows Settings.
+    pub animate: bool,
     watch: Watch,
     /// What is behind the bar right now. Liquid shows as Blur until it is ready.
     pub look: Look,
@@ -800,6 +892,35 @@ impl Surface {
             if integration && SetWindowSubclass(hwnd, Some(events), HOOK, 0) != 0 {
                 self.tray_ok = tray(hwnd, true);
                 self.key_ok = set_key(hwnd, key)
+            }
+        }
+    }
+    pub fn gliding(&self) -> bool {
+        self.glide.is_some()
+    }
+    /// Moves toward tucked or open. Call again until `gliding` is false.
+    pub fn tuck(&mut self, away: bool, at_once: bool) {
+        let to = f32::from(u8::from(away));
+        // Liquid reallocates its textures for every size, so it jumps.
+        if at_once || !self.animate || self.chosen == Look::Liquid {
+            self.tucked = to;
+            self.glide = None;
+            return;
+        }
+        if self.glide.as_ref().map_or(self.tucked, |g| g.to) != to {
+            self.glide = Some(Glide {
+                start: Instant::now(),
+                from: self.tucked,
+                to,
+            });
+        }
+        if let Some(g) = &self.glide {
+            let t = g.start.elapsed().as_secs_f32() / GLIDE.as_secs_f32();
+            if t >= 1. {
+                self.tucked = to;
+                self.glide = None;
+            } else {
+                self.tucked = g.from + (g.to - g.from) * (1. - (1. - t).powi(3));
             }
         }
     }
@@ -927,6 +1048,7 @@ impl Surface {
         // of a successful region. Temporary pieces and failed transfers are released here.
         unsafe {
             if hide {
+                *self.watch.zone.lock().unwrap() = None;
                 if !self.hidden {
                     ShowWindow(hwnd, SW_HIDE);
                     if let Some(blur) = &self.blur {
@@ -939,7 +1061,21 @@ impl Surface {
                 }
                 return;
             }
-            let f = d.place(w, h, float);
+            let mut f = d.place(w, h, float && self.tucked < 1.);
+            f.y = d.y + ((f.y - d.y) as f32 * (1. - self.tucked)).round() as i32;
+            // Reaches the screen edge above a floating bar, and a little past
+            // the other sides once open so the mouse can wander.
+            let slack = if self.tucked < 1. {
+                6 * d.dpi.max(96) as i32 / 96
+            } else {
+                0
+            };
+            *self.watch.zone.lock().unwrap() = Some([
+                f.x - slack,
+                d.y,
+                f.x + f.width + slack,
+                f.y + f.height + slack,
+            ]);
             if self.last != Some(f) || self.hidden {
                 SetWindowPos(
                     hwnd,
@@ -1001,6 +1137,50 @@ mod tests {
         surface.watch.pin.store(usize::MAX >> 8, Ordering::Release);
         surface.pin(None);
         surface.follow(false);
+    }
+    #[test]
+    fn brushing_past_the_bar_neither_opens_nor_closes_it() {
+        let mut hover = Hover::default();
+        let mut check = |s: &str, expected: &[bool]| {
+            let changes: Vec<_> = s.chars().filter_map(|c| hover.settle(c == 'x')).collect();
+            assert_eq!(changes, expected, "{s}");
+        };
+        check(".x.x.", &[]);
+        check("xx", &[true]);
+        check("...x...x", &[]);
+        check("....", &[false]);
+        check("..xxx....", &[true, false]);
+    }
+    #[test]
+    fn the_mouse_zone_reaches_the_screen_edge_and_nothing_when_hidden() {
+        let watch = Watch::default();
+        assert!(!watch.hovered(true));
+        *watch.zone.lock().unwrap() = Some([100, -50, 200, -30]);
+        for (at, inside) in [((100, -50), true), ((199, -31), true), ((200, -40), false)] {
+            *VIRTUAL.lock().unwrap() = Some(at);
+            assert_eq!(watch.hovered(false), inside, "{at:?}");
+        }
+        *VIRTUAL.lock().unwrap() = None;
+    }
+    #[test]
+    fn tucking_glides_there_and_back_and_can_turn_around() {
+        let mut s = Surface::default();
+        s.tuck(true, false);
+        assert_eq!((s.tucked, s.gliding()), (1., false));
+        s.animate = true;
+        s.tuck(false, false);
+        assert!(s.gliding() && s.tucked > 0.9);
+        std::thread::sleep(GLIDE / 3);
+        s.tuck(false, false);
+        let part = s.tucked;
+        assert!(part > 0. && part < 0.9);
+        s.tuck(true, false);
+        assert!(s.gliding() && (s.tucked - part).abs() < 0.2);
+        std::thread::sleep(GLIDE);
+        s.tuck(true, false);
+        assert_eq!((s.tucked, s.gliding()), (1., false));
+        s.tuck(false, true);
+        assert_eq!((s.tucked, s.gliding()), (0., false));
     }
     #[test]
     fn floating_expansion_does_not_block_the_desktop_beside_the_pill() {

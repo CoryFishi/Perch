@@ -133,13 +133,17 @@ impl Running {
             assert_ne!(PostMessageW(self.hwnd, event, w, l), 0)
         }
     }
+    fn rect(&self) -> RECT {
+        let mut rect = RECT::default();
+        // SAFETY: the rect output is owned by this frame.
+        unsafe { assert_ne!(GetWindowRect(self.hwnd, &mut rect), 0) }
+        rect
+    }
     #[track_caller]
     fn size(&self, w: i32, h: i32) {
         let start = Instant::now();
         loop {
-            let mut rect = RECT::default();
-            // SAFETY: the rect output is owned by this frame.
-            unsafe { assert_ne!(GetWindowRect(self.hwnd, &mut rect), 0) }
+            let rect = self.rect();
             let actual = (rect.right - rect.left, rect.bottom - rect.top);
             if actual == (self.px(w), self.px(h)) {
                 sleep(Duration::from_millis(170));
@@ -360,12 +364,73 @@ fn native_demo_controls() {
     sample.click(28, 22);
     sample.size(502, 606);
     sample.click(472, 71);
-    sample.size(476, 564);
+    sample.size(476, 604);
     sample.click(331, 157);
     sample.wait_for_pill();
     sample.escape();
     sample.size(800, 626);
     sample.verify_shape();
+    sample.exit();
+}
+
+#[test]
+#[ignore = "opens a short-lived demo bar on a separate desktop"]
+fn native_bar_tucks_away() {
+    let _lock = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    let desktop = Desktop::create();
+    let mut sample = Running::start(&desktop, None, true);
+    let point = |sample: &Running, x: i32, y: i32| {
+        let xy = (sample.px(x) & 0xffff) | (sample.px(y) << 16);
+        sample.post(WM_MOUSEMOVE, 0, xy as isize);
+    };
+    for (chip, w, h) in [(346, 462, 6), (410, 104, 18)] {
+        sample.click(28, 22);
+        sample.size(502, 606);
+        sample.click(472, 71);
+        sample.size(476, 604);
+        sample.click(chip, 303);
+        sample.escape();
+        sample.size(502, 606);
+        sample.escape();
+        sample.size(w, h);
+        point(&sample, w / 2, 2);
+        sample.size(462, 46);
+        // Still out while the mouse is on it.
+        sleep(Duration::from_millis(600));
+        sample.size(462, 46);
+        point(&sample, 230, 300);
+        sample.size(w, h);
+        point(&sample, w / 2, 2);
+        sample.size(462, 46);
+    }
+    // A floating bar rests on the screen edge and drops to its usual place.
+    let top = sample.rect().top;
+    sample.click(28, 22);
+    sample.size(502, 606);
+    sample.click(472, 71);
+    sample.size(476, 604);
+    sample.click(331, 157);
+    sample.wait_for_pill();
+    sample.click(346, 311);
+    sample.escape();
+    sample.size(800, 626);
+    sample.escape();
+    sample.size(462, 6);
+    assert_eq!(sample.rect().top, top);
+    point(&sample, 231, 2);
+    let mut steps = vec![];
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(700) {
+        let r = sample.rect();
+        let now = (r.top - top, r.bottom - r.top);
+        if steps.last().is_none_or(|(_, s)| *s != now) {
+            steps.push((start.elapsed().as_millis(), now));
+        }
+        sleep(Duration::from_millis(1));
+    }
+    println!("Slide: {steps:?}");
+    sample.size(462, 46);
+    assert_eq!(sample.rect().top, top + sample.px(12));
     sample.exit();
 }
 
@@ -453,7 +518,7 @@ fn native_scratch_to_offline_provider() -> anyhow::Result<()> {
     ui.click(30, 21);
     ui.size(502, 606);
     ui.click(470, 74);
-    ui.size(476, 564);
+    ui.size(476, 604);
     for (y, expected) in [(236, "byte"), (301, "scout"), (366, "owl"), (171, "pip")] {
         ui.click(130, 223);
         ui.click(170, y);
@@ -747,8 +812,12 @@ fn native_rendered_panels() {
     for (scene, width, height) in [
         ("bar", 462, 46),
         ("working", 462, 46),
+        ("sliver", 462, 6),
+        ("float-sliver", 462, 6),
+        ("tab", 104, 18),
+        ("float-tab", 104, 18),
         ("idle", 462, 46),
-        ("agents", 476, 564),
+        ("agents", 476, 604),
         ("scratch", 502, 428),
         ("list", 502, 606),
         ("activity", 502, 606),
@@ -784,7 +853,7 @@ fn native_rendered_panels() {
         ("mixer", 486, 514),
         ("music", 486, 350),
         ("float-music", 486, 350),
-        ("settings", 476, 564),
+        ("settings", 476, 604),
     ] {
         let path = format!("target/test-perch-{scene}.png");
         let before = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
@@ -815,7 +884,8 @@ fn native_rendered_panels() {
             .as_chunks::<4>()
             .0
             .iter()
-            .filter(|p| p[0] > 150 && p[1] > 150 && p[2] > 150)
+            // Blue is left out because a sliver only has its amber mark.
+            .filter(|p| p[0] > 150 && p[1] > 150)
             .count();
         assert!(
             light > 50 && light < pixels.len() / 8,

@@ -1,4 +1,5 @@
 use crate::app::{App, Directory, Msg, Panel, Picker, Tab};
+use crate::settings::Tuck;
 use iced::{
     Alignment::Center,
     Background, Border, Color, Element, Fill, Font,
@@ -382,41 +383,86 @@ impl App {
             ));
         let radius = match (self.settings.floating, self.panel) {
             (true, _) => 23.into(),
-            (_, Panel::Compact) if self.alert.is_none() && self.audio_error.is_empty() => {
-                iced::border::bottom(EDGE_RADIUS)
-            }
+            (_, Panel::Compact) if !self.noticed() => iced::border::bottom(EDGE_RADIUS),
             _ => 0.into(),
         };
+        container(r)
+            .style(self.plate(radius))
+            .padding([0, 11])
+            .height(46)
+            .width(Fill)
+            .align_y(Center)
+            .clip(true)
+            .into()
+    }
+
+    /// What the bar's controls sit on.
+    fn plate(&self, radius: iced::border::Radius) -> impl Fn(&iced::Theme) -> container::Style {
         let bg = if self.settings.floating {
             iced::color!(0x191a21)
         } else {
             PILL
         };
         let look = self.surface.look;
-        container(r)
-            .style(move |_| match look {
-                Look::Solid => style(bg, radius),
-                Look::Blur => glass(
-                    sheen(
-                        Color::from_rgba8(70, 78, 97, 0.68),
-                        Color::from_rgba8(28, 31, 41, 0.78),
-                    ),
-                    0.07,
-                    radius,
+        move |_| match look {
+            Look::Solid => style(bg, radius),
+            Look::Blur => glass(
+                sheen(
+                    Color::from_rgba8(70, 78, 97, 0.68),
+                    Color::from_rgba8(28, 31, 41, 0.78),
                 ),
-                Look::Liquid => glass(
-                    sheen(
-                        Color::from_rgba8(18, 20, 28, 0.10),
-                        Color::from_rgba8(18, 20, 28, 0.22),
-                    ),
-                    0.,
-                    radius,
+                0.07,
+                radius,
+            ),
+            Look::Liquid => glass(
+                sheen(
+                    Color::from_rgba8(18, 20, 28, 0.10),
+                    Color::from_rgba8(18, 20, 28, 0.22),
                 ),
-            })
-            .padding([0, 11])
-            .height(46)
-            .width(Fill)
-            .align_y(Center)
+                0.,
+                radius,
+            ),
+        }
+    }
+
+    /// The bar while it is tucked away or on the move. The controls only appear
+    /// once there is room for them.
+    fn tucked(&self) -> El<'_> {
+        let (width, height) = self.dimensions();
+        if width >= 400 && height >= 34 {
+            return self.strip();
+        }
+        let away = self.surface.tucked >= 1.;
+        let (_, running, pending) = self.activity();
+        let content: El<'_> = match self.settings.tuck {
+            Tuck::Sliver if away && pending > 0 => container(Space::new().width(44).height(2))
+                .style(|_| style(AMBER, 1))
+                .into(),
+            Tuck::Tab if away && !self.online => label("Offline", 11, MUTED).into(),
+            Tuck::Tab if away => {
+                let count = |n: usize, c| {
+                    row![dotted(c), strong(n.to_string(), 11, INK)]
+                        .spacing(5)
+                        .align_y(Center)
+                };
+                let mut counts = row![count(running, if running > 0 { GREEN } else { MUTED })]
+                    .spacing(12)
+                    .align_y(Center);
+                if pending > 0 {
+                    counts = counts.push(count(pending, AMBER))
+                }
+                counts.into()
+            }
+            _ => space().into(),
+        };
+        let radius = if self.settings.floating && !away {
+            23.into()
+        } else {
+            iced::border::bottom(EDGE_RADIUS.min(height / 2))
+        };
+        container(content)
+            .style(self.plate(radius))
+            .center(Fill)
             .clip(true)
             .into()
     }
@@ -483,6 +529,9 @@ impl App {
     pub fn view(&self) -> El<'_> {
         let floating = self.settings.floating;
         let expanded = self.panel != Panel::Compact;
+        if !expanded && self.surface.tucked > 0. {
+            return self.tucked();
+        }
         let mut base = Column::new().width(Fill).height(Fill).align_x(Center);
         let strip = self.strip();
         base = base.push(if floating {
@@ -524,7 +573,7 @@ impl App {
             _ => iced::border::bottom(EDGE_RADIUS),
         };
         let look = self.surface.look;
-        let noticed = self.alert.is_some() || !self.audio_error.is_empty();
+        let noticed = self.noticed();
         base = base.push(
             container(panel)
                 .style(move |_| {

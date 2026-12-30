@@ -1,5 +1,6 @@
 //! The explicit --demo process never connects to T3 or Windows audio.
 use crate::app::{App, Directory, Msg, Panel, Picker, Tab};
+use crate::settings::Tuck;
 use iced::futures::channel::mpsc::UnboundedSender;
 use perch::platform::mic::Update;
 use perch::{
@@ -461,6 +462,8 @@ pub fn setup(app: &mut App, scene: &str, tx: UnboundedSender<Msg>) {
             }
         }
         "music" => app.panel = Panel::Music,
+        "sliver" => app.settings.tuck = Tuck::Sliver,
+        "tab" => app.settings.tuck = Tuck::Tab,
         "settings" | "agents" => {
             app.panel = Panel::Settings;
             if scene == "agents" {
