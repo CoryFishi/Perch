@@ -1140,6 +1140,18 @@ fn quieting_calls_tells_the_worker_and_quitting_releases_it() {
         rx.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Disconnected)
     );
+    // The tray has its own way out.
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.sound = Some(tx);
+    let _ = a.update(Msg::Native(Native::Quit));
+    assert!(
+        rx.try_iter()
+            .all(|c| matches!(c, sound::Command::MixerVisible(_)))
+    );
+    assert_eq!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    );
 }
 
 #[test]

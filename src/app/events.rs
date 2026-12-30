@@ -335,12 +335,17 @@ impl App {
                 self.hidden = true;
                 Task::none()
             }
-            Native::Quit => iced::exit(),
+            Native::Quit => self.quit(),
             Native::Reposition => {
                 self.surface.invalidate();
                 Task::none()
             }
         }
+    }
+    fn quit(&mut self) -> Task<Msg> {
+        // Ends the audio worker, which restores a volume lowered for a call.
+        self.sound = None;
+        iced::exit()
     }
     pub fn update(&mut self, msg: Msg) -> Task<Msg> {
         let focus = matches!(
@@ -411,11 +416,7 @@ impl App {
                     self.goto(Panel::Compact)
                 }
             }
-            Msg::Quit => {
-                // Ends the audio worker, which restores a volume lowered for a call.
-                self.sound = None;
-                task = iced::exit()
-            }
+            Msg::Quit => task = self.quit(),
             Msg::Panel(panel) => task = self.nav(panel),
             Msg::Attention => {
                 let was = self.attention && matches!(self.panel, Panel::Threads | Panel::Thread);
