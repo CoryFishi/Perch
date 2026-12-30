@@ -151,6 +151,8 @@ impl Repeat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     MixerVisible(bool),
+    /// Read each app's level once, for a request that may be about it.
+    Look,
     /// Quiet Spotify during calls. Off until asked.
     QuietCalls(bool),
     SetMaster {
@@ -356,6 +358,11 @@ fn run(requests: Receiver<Command>, updates: Sender<Snapshot>) {
                 if show {
                     next_audio = now;
                 }
+                continue;
+            }
+            Command::Look => {
+                next_audio = now;
+                next_mixer = Some(now);
                 continue;
             }
             Command::QuietCalls(on) => {

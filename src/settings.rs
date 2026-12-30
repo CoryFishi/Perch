@@ -35,6 +35,60 @@ pub enum Tuck {
     Tab,
 }
 
+/// How fast answers are read.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Pace {
+    Slow,
+    #[default]
+    Normal,
+    Fast,
+    Faster,
+}
+
+impl Pace {
+    pub const ALL: [(Self, &'static str); 4] = [
+        (Self::Slow, "Slow"),
+        (Self::Normal, "Normal"),
+        (Self::Fast, "Fast"),
+        (Self::Faster, "Faster"),
+    ];
+
+    /// Times the voice's own speed.
+    pub fn rate(self) -> f32 {
+        match self {
+            Self::Slow => 0.85,
+            Self::Normal => 1.0,
+            Self::Fast => 1.2,
+            Self::Faster => 1.4,
+        }
+    }
+    fn is_normal(&self) -> bool {
+        *self == Self::Normal
+    }
+}
+
+/// How much of an answer is read aloud. All of it is always on screen.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Aloud {
+    #[default]
+    Full,
+    Start,
+    Off,
+}
+
+impl Aloud {
+    pub const ALL: [(Self, &'static str); 3] = [
+        (Self::Full, "All"),
+        (Self::Start, "Short"),
+        (Self::Off, "Off"),
+    ];
+    fn is_full(&self) -> bool {
+        *self == Self::Full
+    }
+}
+
 /// The name is kept so Settings can show which monitor is missing.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -57,6 +111,10 @@ pub struct Settings {
     /// Who reads answers aloud. Empty for the Windows default.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub speaker: String,
+    #[serde(skip_serializing_if = "Pace::is_normal")]
+    pub pace: Pace,
+    #[serde(skip_serializing_if = "Aloud::is_full")]
+    pub aloud: Aloud,
     pub agent_icon: AgentIcon,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_model: Option<perch::t3::ModelPreference>,
@@ -80,6 +138,8 @@ impl Default for Settings {
             quiet_calls: true,
             talk: false,
             speaker: String::new(),
+            pace: Pace::Normal,
+            aloud: Aloud::Full,
             agent_icon: AgentIcon::default(),
             last_model: None,
             remote_models: Default::default(),
@@ -181,6 +241,21 @@ mod tests {
             assert_eq!(saved.tuck, tuck);
         }
         assert_eq!(Settings::decode(br#"{"floating":true}"#).tuck, Tuck::Off);
+    }
+    #[test]
+    fn reading_choices_round_trip_and_older_files_read_as_before() {
+        for (pace, _) in Pace::ALL {
+            for (aloud, _) in Aloud::ALL {
+                let p = Settings {
+                    pace,
+                    aloud,
+                    ..Settings::default()
+                };
+                assert_eq!(Settings::decode(&serde_json::to_vec(&p).unwrap()), p);
+            }
+        }
+        let old = Settings::decode(br#"{"talk":true,"speaker":"af_heart"}"#);
+        assert_eq!((old.pace, old.aloud), (Pace::Normal, Aloud::Full));
     }
     #[test]
     fn every_glass_choice_round_trips_and_older_files_keep_theirs() {

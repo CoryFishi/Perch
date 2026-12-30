@@ -17,6 +17,17 @@ pub enum PermissionMode {
     FullAccess,
 }
 
+impl PermissionMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ApprovalRequired => "Ask first",
+            Self::AutoAcceptEdits => "Accept edits",
+            Self::Auto => "Auto",
+            Self::FullAccess => "Full access",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Launch {
     pub text: String,

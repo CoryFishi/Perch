@@ -6,11 +6,22 @@ use perch::{
         mic::{self, Recording, Update},
         speech::{self, Speaker, download},
     },
-    spoken::{self, Request},
+    spoken::{self, Place, Request},
 };
+use std::time::Instant;
+
+mod audio;
+mod compose;
+mod questions;
+use compose::{Draft, Sending};
 
 /// About a minute of speech before asking whether to go on.
 const PART: usize = 900;
+/// The first few sentences.
+const START: usize = 250;
+const CLICK: &str = "Permissions need a click, so I can't do that one.";
+const HELP: &str = "Ask what needs you, or what it's asking. Say read it, or reply and your \
+message, then send it. Say new thread and what it should do. Say skip, volume thirty, or mute.";
 
 #[derive(Default)]
 pub enum Stage {
@@ -22,6 +33,12 @@ pub enum Stage {
         finishing: bool,
     },
     Thinking,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Want {
+    Reply,
+    Question,
 }
 
 #[derive(Default)]
@@ -36,13 +53,14 @@ pub struct Talk {
     speaker: Option<Speaker>,
     said: String,
     rest: String,
-    /// Read this thread once its messages arrive.
-    awaiting: Option<String>,
+    /// Read this from the thread once it arrives.
+    awaiting: Option<(String, Want)>,
     /// What "it" means.
     topic: Option<String>,
-    /// A reply waiting for "send", exactly as it was read back.
-    draft: Option<(String, String)>,
-    sending: bool,
+    pub(super) draft: Option<Draft>,
+    sending: Option<Sending>,
+    change: Option<audio::Change>,
+    changes: u64,
     /// Installed in Windows, once the picker has been opened.
     pub voices: Vec<speech::Voice>,
     /// Whether the natural voices are here.
@@ -57,6 +75,13 @@ pub struct Fetching {
     pub percent: u8,
     /// Used once it's here.
     pub voice: String,
+}
+
+impl Talk {
+    /// What "it" means from here on.
+    pub(super) fn about(&mut self, id: &str) {
+        self.topic = Some(id.into())
+    }
 }
 
 impl App {
@@ -78,7 +103,9 @@ impl App {
         if !self.online {
             return self.say("T3 is offline. Open it to use voice.");
         }
-        if speech::natural(&self.settings.speaker).is_some()
+        self.talk.change = None;
+        if self.settings.aloud != Aloud::Off
+            && speech::natural(&self.settings.speaker).is_some()
             && let Some(speaker) = self.speaker()
         {
             // It loads while the person is still talking.
@@ -103,6 +130,7 @@ impl App {
         self.talk.line = "Listening. Let go when you're done.".into();
         self.talk.shown += 1;
         self.dispatch(t3::Action::PrepareVoice);
+        self.sound_command(sound::Command::Look);
         task
     }
 
@@ -154,11 +182,11 @@ impl App {
     pub(super) fn talk_offline(&mut self) -> Task<Msg> {
         self.talk.awaiting = None;
         // A lost connection leaves a send unconfirmed.
-        let sending = std::mem::take(&mut self.talk.sending);
+        let sending = self.talk.sending.take().is_some();
         if self.talking() || sending {
             self.talk.stage = Stage::Idle;
             return self.say(if sending {
-                "T3 disconnected. Check the thread before sending again."
+                "T3 disconnected. Check whether that was sent before trying again."
             } else {
                 "T3 disconnected. Try again once it's open."
             });
@@ -202,7 +230,9 @@ impl App {
 
     fn say(&mut self, text: &str) -> Task<Msg> {
         self.talk.said = text.into();
-        self.speak(text);
+        if self.settings.aloud != Aloud::Off {
+            self.speak(text)
+        }
         self.show(text)
     }
 
@@ -218,9 +248,12 @@ impl App {
     }
 
     fn speak(&mut self, text: &str) {
-        let voice = self.settings.speaker.clone();
+        let reading = speech::Reading {
+            voice: self.settings.speaker.clone(),
+            rate: self.settings.pace.rate(),
+        };
         if let Some(speaker) = self.speaker() {
-            speaker.say(text, &voice)
+            speaker.say(text, reading)
         }
     }
 
@@ -308,6 +341,20 @@ impl App {
         self.speak("This is how I'll read to you. Two threads are waiting.")
     }
 
+    pub(super) fn choose_pace(&mut self, pace: Pace) {
+        self.settings.pace = pace;
+        self.save_settings();
+        self.speak("This is how fast I'll read to you.")
+    }
+
+    pub(super) fn choose_aloud(&mut self, aloud: Aloud) {
+        self.settings.aloud = aloud;
+        self.save_settings();
+        if aloud == Aloud::Off {
+            self.talk_hush()
+        }
+    }
+
     fn title(&self, id: &str) -> String {
         self.list
             .threads
@@ -318,7 +365,9 @@ impl App {
     fn obey(&mut self, heard: &str) -> Task<Msg> {
         let request = spoken::parse(heard);
         match request {
-            Request::Waiting | Request::Running | Request::Finished => self.summary(&request),
+            Request::Waiting | Request::Running | Request::Finished | Request::Failed => {
+                self.summary(&request)
+            }
             Request::Open(query) => match self.pick(&query) {
                 Ok(id) => {
                     self.visit(&id);
@@ -328,17 +377,12 @@ impl App {
                 Err(reason) => self.say(&reason),
             },
             Request::Read(query) => match self.pick(&query) {
-                Ok(id) => {
-                    self.visit(&id);
-                    self.talk.awaiting = Some(id);
-                    if self.detail.is_some() {
-                        self.talk_read()
-                    } else {
-                        self.show("Opening it…")
-                    }
-                }
+                Ok(id) => self.fetch(&id, Want::Reply),
                 Err(reason) => self.say(&reason),
             },
+            Request::Asking(query) => self.talk_asking(&query),
+            Request::Pick(choice) => self.talk_pick(&choice),
+            Request::Show(place) => self.talk_show(place),
             Request::More if self.talk.rest.is_empty() => self.say("That was all of it."),
             Request::More => {
                 let rest = std::mem::take(&mut self.talk.rest);
@@ -352,17 +396,11 @@ impl App {
                     self.say(&said)
                 }
             }
-            Request::Reply(text) => self.talk_reply(&text),
+            Request::Reply { to, text } => self.talk_reply(to.as_deref(), &text),
+            Request::Start { rest, direct } => self.talk_new(&rest, direct),
             Request::Send => self.talk_send(),
-            Request::Cancel => {
-                if self.draft_matches() {
-                    self.editor = text_editor::Content::new();
-                    self.talk.draft = None;
-                    self.say("Cancelled.")
-                } else {
-                    self.show("There's no reply to cancel.")
-                }
-            }
+            Request::Yes => self.talk_yes(),
+            Request::Cancel => self.talk_cancel(),
             Request::Stop => {
                 self.talk.line.clear();
                 Task::none()
@@ -374,18 +412,15 @@ impl App {
             }
             Request::NextSong => self.play(sound::Command::Next, "Next song."),
             Request::PreviousSong => self.play(sound::Command::Previous, "Previous song."),
-            Request::PauseMusic | Request::PlayMusic => {
-                let play = request == Request::PlayMusic;
-                match self.audio.track.as_ref().map(|t| t.playing) {
-                    None => self.say("Spotify isn't ready. Play something there first."),
-                    Some(playing) if playing == play => Task::none(),
-                    Some(_) => self.play(
-                        sound::Command::PlayPause,
-                        if play { "Playing." } else { "Paused." },
-                    ),
-                }
-            }
-            Request::Permission => self.say("Permissions need a click, so I can't do that one."),
+            Request::PauseMusic => self.talk_music(false),
+            Request::PlayMusic => self.talk_music(true),
+            Request::Song => self.talk_song(),
+            Request::Shuffle(on) => self.talk_shuffle(on),
+            Request::Volume { music, level } => self.talk_volume(music, level),
+            Request::Mute(want) => self.talk_mute(want),
+            Request::Output(name) => self.talk_output(&name),
+            Request::Help => self.say(HELP),
+            Request::Permission => self.say(CLICK),
             Request::Unknown => {
                 let line = format!("I heard: {heard} I don't know how to do that yet.");
                 self.say(&line)
@@ -393,10 +428,16 @@ impl App {
         }
     }
 
-    // Music answers for itself, so only show these.
-    fn play(&mut self, command: sound::Command, line: &str) -> Task<Msg> {
-        self.sound_command(command);
-        self.show(line)
+    fn talk_show(&mut self, place: Place) -> Task<Msg> {
+        self.talk.line.clear();
+        self.nav(match place {
+            Place::Threads => Panel::Threads,
+            Place::Scratch => Panel::Scratch,
+            Place::Sound => Panel::Mixer,
+            Place::Music => Panel::Music,
+            Place::Settings => Panel::Settings,
+            Place::Spotify => return self.play(sound::Command::OpenSpotify, "Opening Spotify…"),
+        })
     }
 
     fn summary(&mut self, request: &Request) -> Task<Msg> {
@@ -411,7 +452,8 @@ impl App {
                 Request::Running => !t.child && t.state() == "running",
                 _ => {
                     !t.child
-                        && matches!(t.state(), "completed" | "failed")
+                        && (t.state() == "failed"
+                            || *request == Request::Finished && t.state() == "completed")
                         && now - t.completed < 12 * 60 * 60 * 1000
                 }
             })
@@ -424,7 +466,7 @@ impl App {
             .map(|t| match t.state() {
                 "question" => format!("{} has a question", t.title),
                 "approval" => format!("{} needs a permission", t.title),
-                "failed" => format!("{} failed", t.title),
+                "failed" if *request == Request::Finished => format!("{} failed", t.title),
                 _ => t.title.clone(),
             })
             .collect();
@@ -432,6 +474,7 @@ impl App {
         let (none, some) = match request {
             Request::Waiting => ("Nothing needs you right now.", "waiting for you"),
             Request::Running => ("Nothing is running.", "running"),
+            Request::Failed => ("Nothing failed in the last twelve hours.", "failed"),
             _ => ("Nothing finished in the last twelve hours.", "finished"),
         };
         let Some(first) = first else {
@@ -463,22 +506,32 @@ impl App {
     }
 
     fn visit(&mut self, id: &str) {
-        self.talk.topic = Some(id.into());
+        self.talk.about(id);
         if self.panel != Panel::Thread || self.current != id {
             self.open(id.into());
         }
     }
 
-    /// Reads the thread that was asked for, once it is here.
+    /// Opens a thread and reads this from it once it is here.
+    fn fetch(&mut self, id: &str, want: Want) -> Task<Msg> {
+        self.visit(id);
+        self.talk.awaiting = Some((id.into(), want));
+        if self.detail.is_some() {
+            self.talk_read()
+        } else {
+            self.show("Opening it…")
+        }
+    }
+
     pub(super) fn talk_read(&mut self) -> Task<Msg> {
-        let Some(detail) = self
-            .detail
-            .clone()
-            .filter(|d| self.talk.awaiting.as_ref() == Some(&d.id))
-        else {
+        let Some(detail) = self.detail.clone() else {
             return Task::none();
         };
-        self.talk.awaiting = None;
+        match self.talk.awaiting.take_if(|(id, _)| *id == detail.id) {
+            None => return Task::none(),
+            Some((_, Want::Question)) => return self.talk_question(),
+            Some((_, Want::Reply)) => {}
+        }
         let reply = detail
             .messages
             .iter()
@@ -492,7 +545,7 @@ impl App {
             Some(m) => spoken::prose(&m.body),
         };
         match self.row().map(t3::Thread::state) {
-            Some("question") => text.push_str(" It also has a question for you on screen."),
+            Some("question") => text.push_str(" It also has a question. Ask me: what's it asking?"),
             Some("approval") => text.push_str(" It also needs a permission. Review it on screen."),
             _ => {}
         }
@@ -500,99 +553,24 @@ impl App {
     }
 
     pub(super) fn talk_unread(&mut self, id: &str) -> Task<Msg> {
-        if self.talk.awaiting.as_deref() != Some(id) {
+        if self.talk.awaiting.take_if(|(it, _)| it == id).is_none() {
             return Task::none();
         }
-        self.talk.awaiting = None;
         self.say("I couldn't load that thread.")
     }
 
     fn say_part(&mut self, text: &str) -> Task<Msg> {
-        let (part, rest) = spoken::split(text, PART);
+        let limit = match self.settings.aloud {
+            Aloud::Full => PART,
+            Aloud::Start => START,
+            Aloud::Off => usize::MAX,
+        };
+        let (part, rest) = spoken::split(text, limit);
         self.talk.rest = rest.into();
         if rest.is_empty() {
             self.say(part)
         } else {
             self.say(&format!("{part} There's more. Say keep going to hear it."))
         }
-    }
-
-    fn draft_matches(&self) -> bool {
-        self.talk.draft.as_ref().is_some_and(|(id, text)| {
-            self.panel == Panel::Thread
-                && self.current == *id
-                && self.reply.as_ref() == Some(id)
-                && self.files.is_empty()
-                && self.editor.text().trim() == text
-        })
-    }
-
-    fn talk_reply(&mut self, text: &str) -> Task<Msg> {
-        let text = text.trim();
-        if text.is_empty() {
-            return self.say("Say reply, then your message.");
-        }
-        let id = match self.pick("") {
-            Ok(id) if self.talk.topic.is_some() || self.panel == Panel::Thread => id,
-            _ => return self.say("Open a thread first."),
-        };
-        self.visit(&id);
-        self.tab = Tab::Chat;
-        self.initial_tab = false;
-        self.picker = None;
-        let title = self.title(&id);
-        if !self.composing() {
-            return self.say(&format!("{title} can't take replies here. Open it in T3."));
-        }
-        if !self.draft_is_empty() && !self.draft_matches() {
-            return self.say(&format!(
-                "{title} already has a draft. Send or clear it first."
-            ));
-        }
-        self.editor = text_editor::Content::with_text(text);
-        self.talk.draft = Some((id, text.into()));
-        self.say(&format!("Reply to {title}: {text} Say send or cancel."))
-    }
-
-    fn talk_send(&mut self) -> Task<Msg> {
-        if self.talk.draft.is_none() {
-            return self.say("There's no reply to send.");
-        }
-        // Only the words that were read back, to the thread that was named.
-        if !self.draft_matches() {
-            self.talk.draft = None;
-            return self.say("That draft changed, so I didn't send it.");
-        }
-        let how = match self.row() {
-            Some(row) if row.busy() && row.active_run.is_empty() => {
-                return self.say("The thread is still starting. Try again in a moment.");
-            }
-            Some(row) if row.busy() => t3::Delivery::Queue(row.active_run.clone()),
-            _ => t3::Delivery::Send,
-        };
-        if self.waiting {
-            return self.say("Something else is still sending. Try again in a moment.");
-        }
-        let queued = matches!(how, t3::Delivery::Queue(_));
-        self.tab = Tab::Chat;
-        self.picker = None;
-        self.send(how);
-        if !self.waiting {
-            return self.say("I couldn't send that. Check the thread.");
-        }
-        self.talk.draft = None;
-        self.talk.sending = true;
-        self.show(if queued { "Queueing…" } else { "Sending…" })
-    }
-
-    pub(super) fn talk_sent(&mut self, ok: bool) -> Task<Msg> {
-        if !std::mem::take(&mut self.talk.sending) {
-            return Task::none();
-        }
-        self.say(if ok {
-            "Sent."
-        } else {
-            "That may not have been sent. Check the thread."
-        })
     }
 }

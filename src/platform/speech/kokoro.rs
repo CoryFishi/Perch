@@ -1,5 +1,5 @@
 //! Kokoro, a small speech model that runs on the processor.
-use super::{Order, download};
+use super::{Order, Reading, download};
 use loqui_g2p::{Dialect, G2p, OovFallback};
 use ort::{
     environment::Environment,
@@ -31,7 +31,7 @@ const STYLE: usize = 256;
 
 pub enum Job {
     Warm,
-    Say(u64, String, String),
+    Say(u64, String, Reading),
 }
 
 pub fn start(files: PathBuf, out: Sender<Order>, now: Arc<AtomicU64>) -> Sender<Job> {
@@ -45,18 +45,19 @@ pub fn start(files: PathBuf, out: Sender<Order>, now: Arc<AtomicU64>) -> Sender<
                     Ok(Job::Warm) => {
                         let _ = guard(|| engine.load());
                     }
-                    Ok(Job::Say(turn, text, voice)) => {
+                    Ok(Job::Say(turn, text, reading)) => {
                         let mut rest = text.as_str();
                         let mut first = true;
                         while !rest.is_empty() && turn == now.load(Ordering::Acquire) {
                             let (part, after) = chunk(rest, first);
-                            match guard(|| engine.speak(part, &voice)) {
+                            match guard(|| engine.speak(part, &reading)) {
                                 Ok(audio) => {
                                     let _ = out.send(Order::Audio(turn, audio));
                                 }
                                 Err(error) => {
                                     eprintln!("Natural voice: {error:#}");
-                                    let _ = out.send(Order::Failed(turn, rest.into()));
+                                    let _ =
+                                        out.send(Order::Failed(turn, rest.into(), reading.rate));
                                     break;
                                 }
                             }
@@ -120,7 +121,8 @@ impl Engine {
         self.session = Some(open()?);
         Ok(())
     }
-    fn speak(&mut self, text: &str, voice: &str) -> anyhow::Result<Vec<i16>> {
+    fn speak(&mut self, text: &str, reading: &Reading) -> anyhow::Result<Vec<i16>> {
+        let voice = reading.voice.as_str();
         self.load()?;
         let dialect = Dialect::for_kokoro_voice(voice).unwrap_or(Dialect::American);
         let speech = match self.speech.entry(dialect) {
@@ -142,7 +144,7 @@ impl Engine {
             let made = session.run(ort::inputs![
                 "tokens" => Tensor::from_array((shape, ids))?,
                 "style" => Tensor::from_array(([1, STYLE], style[row..row + STYLE].to_vec()))?,
-                "speed" => Tensor::from_array(([1], vec![1f32]))?,
+                "speed" => Tensor::from_array(([1], vec![reading.rate]))?,
             ])?;
             let (_, samples) = made["audio"].try_extract_tensor::<f32>()?;
             audio.extend(
@@ -347,6 +349,13 @@ mod tests {
         assert_eq!(read, long.split_whitespace().collect::<Vec<_>>());
     }
 
+    fn reading(voice: &str) -> Reading {
+        Reading {
+            voice: voice.into(),
+            rate: 1.0,
+        }
+    }
+
     #[test]
     fn names_in_capitals_are_words() {
         assert_eq!(readable("See README, the API."), "See readme, the API.");
@@ -375,12 +384,12 @@ mod tests {
         let jobs = start(PathBuf::from("missing"), out, now);
         jobs.send(Job::Warm).unwrap();
         for turn in [1, 2] {
-            let job = Job::Say(turn, "One. Two.".into(), "af_heart".into());
+            let job = Job::Say(turn, "One. Two.".into(), reading("af_heart"));
             jobs.send(job).unwrap();
         }
         // The first request was already replaced, so only the second answers.
         let order = orders.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert!(matches!(order, Order::Failed(2, text) if text == "One. Two."));
+        assert!(matches!(order, Order::Failed(2, text, _) if text == "One. Two."));
         drop(jobs);
         assert!(orders.recv_timeout(Duration::from_secs(10)).is_err());
     }
@@ -435,14 +444,20 @@ mod tests {
         let mut engine = Engine::new(files);
         for (id, ..) in super::super::NATURAL {
             let audio = engine
-                .speak("Two threads are waiting for you.", id)
+                .speak("Two threads are waiting for you.", &reading(id))
                 .unwrap();
             let seconds = audio.len() as f32 / RATE as f32;
+            let fast = Reading {
+                rate: 1.4,
+                ..reading(id)
+            };
+            let sooner = engine.speak("Two threads are waiting for you.", &fast);
+            assert!(sooner.unwrap().len() < audio.len(), "{id}");
             assert!((1.0..4.0).contains(&seconds), "{id}: {seconds}");
             let loudest = audio.iter().map(|s| s.unsigned_abs()).max().unwrap();
             assert!(loudest > 3_000, "{id}: {loudest}");
         }
-        assert!(engine.speak("Hello.", "missing").is_err());
-        assert!(engine.speak("❓", "af_heart").unwrap().is_empty());
+        assert!(engine.speak("Hello.", &reading("missing")).is_err());
+        assert!(engine.speak("❓", &reading("af_heart")).unwrap().is_empty());
     }
 }

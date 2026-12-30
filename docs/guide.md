@@ -65,20 +65,32 @@ Turn on **Voice** in Settings, then hold **Ctrl + Alt + V**, speak and let go. P
 
 | Say | What happens |
 |---|---|
-| “What needs me?”, “What’s running?”, “What finished?” | Names up to three threads. |
+| “What needs me?”, “What’s running?”, “What finished?”, “What failed?” | Names up to three threads. |
 | “Open the README thread” | Opens the thread whose title fits best. |
 | “Read it”, “Read the mixer thread” | Reads the last reply. Code and tables are described. |
+| “What’s it asking?” | Reads a question and its options, or what an agent wants permission for. |
+| “Option two”, “Choose the first one” | Marks that answer. Click **Send answers** to send it. |
 | “Keep going”, “Say that again”, “Stop” | Continues a long reply, repeats or stops. |
-| “Reply, use the second option” | Writes the reply in the thread and reads it back. |
-| “Send it”, “Cancel” | Sends or clears that reply. |
-| “Skip this song”, “Pause the music”, “Play music” | Controls Spotify. |
-| “Close” | Closes the panel. |
+| “Reply, use the second option”, “Tell the mixer thread to add tests” | Writes the reply in the thread and reads it back. |
+| “New thread in Perch, fix the mixer” | Writes a new thread and reads it back. Without a project, it goes to Scratch. |
+| “Send it”, “Cancel” | Sends or clears what was read back. |
+| “Skip this song”, “Pause the music”, “Shuffle on”, “What’s playing?” | Controls Spotify. |
+| “Volume 40”, “Turn it down”, “Turn Spotify up” | Changes the volume. |
+| “Mute my mic”, “Switch to my headphones” | Mutes the microphone or changes where sound plays. |
+| “Show my threads”, “Open settings”, “Close” | Opens or closes a panel. |
+| “What can I say?” | Gives a few examples. |
 
-“It” means the last thread you talked about, or the one that is open. Nothing is sent until you say send. If the draft changed after Perch read it back, Perch doesn’t send it. A reply to a working thread is queued. Permissions and questions can’t be answered by voice.
+“It” means the last thread you talked about or opened. Titles, projects and outputs match when speech recognition gets a letter or two wrong. If two fit equally well, Perch names both and does nothing.
+
+Nothing is sent until you say “send” or “send it”. “Yes” and “go ahead” don’t send. If the draft changed after Perch read it back, Perch doesn’t send it. After five minutes, Perch reads the draft again first. A reply to a working thread is queued. A new thread uses the model and permissions Perch reads back. Voice never starts one in **Full access**. Choose that with a click.
+
+Permissions always need a click. Voice can mark an answer to a question, but only **Send answers** sends it. If you mute your microphone, unmute it in **Sound** before you talk to Perch again.
 
 The microphone is open only while you hold the key. T3 turns the recording into text with the speech model you chose for dictation, so T3 must be running. Perch matches the words itself. No agent is involved until you send a reply.
 
 Under **Reads with** in Settings, [choose who reads](screens/voices.png). Windows voices work straight away. The six natural voices sound less robotic. Choosing one downloads 137 MB from GitHub and the Python package site, once, into `%LOCALAPPDATA%\Perch\voices`. They then run on your PC and nothing you hear is sent anywhere. If one can’t start, Perch uses the default Windows voice. To remove them, quit Perch and delete that folder.
+
+**Reading speed** goes from **Slow** to **Faster**. Under **Read aloud**, **Short** reads the start of a reply and waits for “keep going”. **Off** shows the answers without speaking.
 
 ## Reasoning and permissions
 

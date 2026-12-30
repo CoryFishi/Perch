@@ -1932,6 +1932,11 @@ fn a_spoken_reply_is_sent_only_after_send() {
     // The same words can't go twice.
     say(&mut a, "Send it.");
     assert!(messages(&rx).is_empty());
+    act(
+        &mut a,
+        Msg::T3(t3::Event::Complete(t3::Outcome::Sent("a".into(), None))),
+    );
+    assert_eq!(a.talk.line, "Sent.");
 
     act(&mut a, Msg::T3(t3::Event::Failed("T3 is busy".into())));
     say(&mut a, "Send it.");
@@ -2012,6 +2017,334 @@ fn permissions_are_never_answered_by_voice() {
 }
 
 #[test]
+fn agreeing_never_sends_and_an_old_draft_is_read_again_first() {
+    let (mut a, rx) = voice_app();
+    say(&mut a, "Open the clean up thread.");
+    say(&mut a, "Reply: ship it.");
+    for words in ["Yes.", "Sure, go ahead.", "Okay.", "Do it."] {
+        say(&mut a, words);
+        assert!(messages(&rx).is_empty(), "{words}");
+        assert_eq!(a.talk.line, "To send it, say send it.");
+    }
+    let old = std::time::Instant::now().checked_sub(Duration::from_secs(600));
+    a.talk.draft.as_mut().unwrap().at = old.unwrap();
+    say(&mut a, "Send it.");
+    assert!(messages(&rx).is_empty());
+    assert!(
+        a.talk
+            .line
+            .starts_with("That was a while ago. Reply to Clean up: ship it.")
+    );
+    say(&mut a, "Send it.");
+    assert_eq!(messages(&rx).len(), 1);
+}
+
+#[test]
+fn a_reply_goes_to_the_thread_it_names_or_the_one_last_opened() {
+    let (mut a, rx) = voice_app();
+    say(&mut a, "Open the clean up thread.");
+    say(&mut a, "Reply to the email thread: shorter, please.");
+    assert_eq!(a.current, "c");
+    assert!(
+        a.talk
+            .line
+            .starts_with("Reply to Draft an email: shorter, please.")
+    );
+    say(&mut a, "Cancel.");
+
+    // An unknown name leaves nothing behind to send.
+    say(&mut a, "Reply to the billing thread: pay it.");
+    assert!(a.talk.line.contains("couldn't find"));
+    assert!(a.draft_is_empty());
+    say(&mut a, "Send it.");
+    assert!(messages(&rx).is_empty());
+
+    // "It" follows a click, not only what was said before it.
+    say(&mut a, "Open the email thread.");
+    act(&mut a, Msg::Open("a".into()));
+    act(&mut a, Msg::Close);
+    say(&mut a, "Tell it to stop.");
+    assert_eq!(a.current, "a");
+    say(&mut a, "Send it.");
+    assert_eq!(messages(&rx)[0].0, "a");
+}
+
+#[test]
+fn a_new_thread_starts_only_after_send_and_exactly_as_read_back() {
+    let (mut a, rx) = voice_app();
+    let list = Arc::make_mut(&mut a.list);
+    list.projects[1].title = "Billing".into();
+    say(&mut a, "Start a new thread in Atlas. Fix the tests.");
+    assert_eq!(a.panel, Panel::Scratch);
+    assert!(a.talk.line.starts_with("New thread in Atlas"));
+    assert!(
+        a.talk
+            .line
+            .ends_with("on Auto: Fix the tests. Say send or cancel.")
+    );
+    assert!(starts(&rx).is_empty());
+    say(&mut a, "Yes.");
+    assert!(starts(&rx).is_empty());
+
+    // Any change to where or how it runs needs a new read-back.
+    act(&mut a, Msg::Picker(Some(Picker::Model)));
+    act(&mut a, Msg::Mode(t3::PermissionMode::FullAccess));
+    assert_eq!(a.launch.mode, t3::PermissionMode::FullAccess);
+    say(&mut a, "Send it.");
+    assert!(starts(&rx).is_empty());
+    assert!(a.talk.line.starts_with("That draft changed"));
+    assert_eq!(a.editor.text().trim(), "Fix the tests.");
+
+    // The words left behind are kept, and Full access never carries over.
+    say(&mut a, "New thread in Atlas: something else.");
+    assert!(a.talk.line.starts_with("There's already a draft in Atlas."));
+    write(&mut a, "");
+    say(&mut a, "New thread in Atlas: something else.");
+    assert_eq!(a.launch.mode, t3::PermissionMode::Auto);
+    act(&mut a, Msg::Worktree);
+    say(&mut a, "Send it.");
+    assert!(starts(&rx).is_empty());
+    write(&mut a, "");
+    act(&mut a, Msg::Worktree);
+    say(&mut a, "New thread in Atlas: something else.");
+    say(&mut a, "Send it.");
+    let sent = starts(&rx);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].project.as_deref(), Some("p"));
+    assert_eq!(sent[0].text.trim(), "something else.");
+    assert_eq!(sent[0].mode, t3::PermissionMode::Auto);
+    assert!(sent[0].worktree);
+
+    act(
+        &mut a,
+        Msg::T3(t3::Event::Complete(t3::Outcome::Started("a".into(), None))),
+    );
+    assert_eq!((a.panel, a.current.as_str()), (Panel::Thread, "a"));
+    assert_eq!(a.talk.line, "Started.");
+    say(&mut a, "Send it.");
+    assert!(starts(&rx).is_empty());
+}
+
+#[test]
+fn a_new_thread_needs_a_known_place() {
+    let (mut a, rx) = voice_app();
+    say(&mut a, "New thread in Atlas: fix it.");
+    assert!(a.talk.line.contains("More than one project"));
+    say(&mut a, "New thread in Payroll: fix it.");
+    assert!(a.talk.line.contains("payroll"));
+    assert_eq!(a.panel, Panel::Threads);
+    say(&mut a, "New thread: compare two tools.");
+    assert!(a.talk.line.starts_with("New thread in Scratch"));
+    assert_eq!(a.launch.project, None);
+    say(&mut a, "Cancel.");
+    assert!(a.draft_is_empty());
+    say(&mut a, "Send it.");
+    assert!(starts(&rx).is_empty());
+}
+
+fn asked(questions: &[(&str, &str, bool, &[&str])]) -> Msg {
+    let questions = questions.iter().map(|&(id, title, multi, labels)| {
+        let options = labels.iter().map(|label| t3::Choice {
+            label: (*label).into(),
+            value: format!("{id}:{label}"),
+            ..Default::default()
+        });
+        t3::Question {
+            id: id.into(),
+            title: title.into(),
+            options: options.collect(),
+            multi,
+            minimum: 1,
+            required: true,
+            ..Default::default()
+        }
+    });
+    let request = t3::Request {
+        id: "q".into(),
+        thread: "b".into(),
+        kind: "user_input".into(),
+        active: true,
+        questions: questions.collect(),
+        ..Default::default()
+    };
+    Msg::T3(t3::Event::Content(Arc::new(t3::Detail {
+        id: "b".into(),
+        requests: vec![request],
+        ..Default::default()
+    })))
+}
+
+#[test]
+fn an_answer_can_be_chosen_by_voice_but_only_a_click_sends_it() {
+    let (mut a, rx) = voice_app();
+    say(&mut a, "Option two.");
+    assert!(a.talk.line.starts_with("There's no question open."));
+    say(&mut a, "What's it asking?");
+    assert_eq!(a.current, "b");
+    act(
+        &mut a,
+        asked(&[
+            ("db", "Which database?", false, &["Postgres", "SQLite"]),
+            ("os", "Which systems?", true, &["Windows", "Linux"]),
+        ]),
+    );
+    assert_eq!(a.tab, Tab::Review);
+    assert!(
+        a.talk
+            .line
+            .contains("Which database? Option 1, Postgres. Option 2, SQLite.")
+    );
+    let picked = |a: &App, id: &str| a.review.picks.get(id).cloned().unwrap_or_default();
+
+    say(&mut a, "Redis, option nine.");
+    say(&mut a, "Choose Redis.");
+    assert!(picked(&a, "db").is_empty());
+    say(&mut a, "Option two.");
+    assert_eq!(picked(&a, "db"), ["db:SQLite"]);
+    assert!(a.talk.line.contains("Next question. Which systems?"));
+    say(&mut a, "Pick Windows.");
+    assert_eq!(picked(&a, "os"), ["os:Windows"]);
+    assert!(a.talk.line.ends_with("Click Send answers to send it."));
+    // Nothing said from here on submits or clears it. `messages` fails if it does.
+    for words in ["Send it.", "Yes.", "Submit.", "Option one.", "Go ahead."] {
+        say(&mut a, words);
+        assert_eq!(picked(&a, "db"), ["db:SQLite"], "{words}");
+        assert_eq!(picked(&a, "os"), ["os:Windows"], "{words}");
+    }
+    assert!(messages(&rx).is_empty());
+    let epoch = a.review.epoch;
+    act(&mut a, Msg::Answer(epoch));
+    assert!(rx.try_iter().any(|m| matches!(m, t3::Action::Reply(..))));
+}
+
+#[test]
+fn choosing_one_of_several_twice_keeps_it() {
+    let (mut a, rx) = voice_app();
+    say(&mut a, "What's it asking?");
+    act(
+        &mut a,
+        asked(&[("os", "Which systems?", true, &["Windows", "Linux"])]),
+    );
+    for words in ["Option one.", "Option one.", "Choose Linux."] {
+        say(&mut a, words);
+    }
+    assert_eq!(a.review.picks["os"], ["os:Windows", "os:Linux"]);
+    assert!(messages(&rx).is_empty());
+}
+
+#[test]
+fn a_permission_is_read_out_and_left_for_a_click() {
+    let (mut a, rx) = voice_app();
+    say(&mut a, "What's the review thread asking?");
+    act(
+        &mut a,
+        Msg::T3(t3::Event::Content(sample("b", "cargo test"))),
+    );
+    assert!(a.talk.line.contains("cargo test"));
+    assert!(a.talk.line.ends_with("That needs a click."));
+    for words in ["Option one.", "Yes.", "Choose allow."] {
+        say(&mut a, words);
+        assert!(
+            a.talk.line.starts_with("Permissions need a click"),
+            "{words}"
+        );
+        assert!(a.review.confirm.is_none(), "{words}");
+    }
+    say(&mut a, "What's the clean up thread asking?");
+    assert_eq!(a.talk.line, "Clean up isn't asking anything.");
+    assert!(messages(&rx).is_empty());
+}
+
+#[test]
+fn sound_is_changed_by_voice_and_a_mute_is_confirmed() {
+    let (mut a, _rx) = voice_app();
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.sound = Some(tx);
+    let output = |id: &str, name: &str, selected| sound::Output {
+        id: id.into(),
+        name: name.into(),
+        selected,
+    };
+    let audio = sound::Snapshot {
+        mic_id: Some("m".into()),
+        mic_muted: Some(false),
+        output_id: Some("s".into()),
+        outputs: vec![output("s", "Speakers", true), output("h", "Headset", false)],
+        master: Some(95),
+        apps: vec![sound::AppVolume {
+            id: "spotify".into(),
+            name: "Spotify".into(),
+            level: 40,
+        }],
+        ..Default::default()
+    };
+    act(&mut a, Msg::Audio(Arc::new(audio.clone())));
+    let heard = |a: &mut App, words: &str| {
+        say(a, words);
+        rx.try_iter()
+            .filter(|c| !matches!(c, sound::Command::Look | sound::Command::MixerVisible(_)))
+            .collect::<Vec<_>>()
+    };
+    let master = |level| sound::Command::SetMaster {
+        id: "s".into(),
+        level,
+    };
+    assert_eq!(heard(&mut a, "Volume thirty."), [master(30)]);
+    assert_eq!(heard(&mut a, "Turn it up."), [master(100)]);
+    assert_eq!(
+        heard(&mut a, "Turn the music down."),
+        [sound::Command::SetApp("spotify".into(), 30)]
+    );
+    assert!(heard(&mut a, "What's the volume?").is_empty());
+    assert_eq!(a.talk.line, "Volume is at 95.");
+    assert!(heard(&mut a, "Pause.").is_empty());
+    assert!(a.talk.line.starts_with("Spotify isn't ready."));
+
+    assert_eq!(
+        heard(&mut a, "Switch to my headphones."),
+        [sound::Command::SelectOutput("h".into())]
+    );
+    // Without word from Windows, it doesn't claim to have worked.
+    act(&mut a, Msg::TalkUnsure(1));
+    assert!(a.talk.line.starts_with("I couldn't confirm that."));
+
+    let mute = sound::Command::SetMic {
+        id: "m".into(),
+        expected_muted: false,
+        muted: true,
+    };
+    assert!(heard(&mut a, "Unmute my mic.").is_empty());
+    assert_eq!(heard(&mut a, "Mute my mic."), [mute]);
+    assert_eq!(a.talk.line, "Muting…");
+    act(&mut a, Msg::Audio(Arc::new(audio.clone())));
+    assert_eq!(a.talk.line, "Muting…");
+    let muted = sound::Snapshot {
+        mic_muted: Some(true),
+        ..audio
+    };
+    act(&mut a, Msg::Audio(Arc::new(muted)));
+    assert!(a.talk.line.starts_with("Muted."));
+    act(&mut a, Msg::TalkUnsure(2));
+    assert!(a.talk.line.starts_with("Muted."));
+}
+
+#[test]
+fn panels_open_by_voice() {
+    let (mut a, _rx) = voice_app();
+    for (words, panel) in [
+        ("Open settings.", Panel::Settings),
+        ("Show the mixer.", Panel::Mixer),
+        ("Open the music player.", Panel::Music),
+        ("Open Scratch.", Panel::Scratch),
+        ("Go back.", Panel::Threads),
+        ("Close.", Panel::Compact),
+    ] {
+        say(&mut a, words);
+        assert_eq!(a.panel, panel, "{words}");
+    }
+}
+
+#[test]
 fn a_reply_is_read_once_its_thread_arrives() {
     let (mut a, _rx) = voice_app();
     say(&mut a, "Read the clean up thread.");
@@ -2040,6 +2373,13 @@ fn a_reply_is_read_once_its_thread_arrives() {
     say(&mut a, "Keep going.");
     say(&mut a, "Keep going.");
     assert_eq!(a.talk.line, "That was all of it.");
+
+    // Reading less changes only how much comes at once.
+    act(&mut a, Msg::Aloud(Aloud::Start));
+    say(&mut a, "Read it.");
+    assert!(a.talk.line.len() < 330 && a.talk.line.ends_with("Say keep going to hear it."));
+    say(&mut a, "Keep going.");
+    assert!(a.talk.line.starts_with("This sentence"));
 }
 
 #[test]

@@ -1,5 +1,6 @@
 use super::composer::option;
 use super::*;
+use crate::settings::{Aloud, Pace};
 use iced::widget::column;
 
 pub(super) fn track_slider<'a, T>(
@@ -438,6 +439,37 @@ impl App {
             .padding([7, 6])
             .width(Fill),
         );
+        let choices = |name: &str, title: &str, chips: Vec<El<'static>>| {
+            container(
+                row![
+                    icon(name, 17, SOFT),
+                    strong(title, 13, INK),
+                    space(),
+                    Row::with_children(chips).spacing(3)
+                ]
+                .spacing(9)
+                .align_y(Center),
+            )
+            .padding([1, 6])
+        };
+        let mark = |on| {
+            if on {
+                (TINT, LILAC)
+            } else {
+                (TRANSPARENT, SOFT)
+            }
+        };
+        let paces = Pace::ALL.map(|(pace, name)| {
+            let (bg, fg) = mark(p.pace == pace);
+            chip(name, Msg::Pace(pace), bg, fg)
+        });
+        let lengths = Aloud::ALL.map(|(aloud, name)| {
+            let (bg, fg) = mark(p.aloud == aloud);
+            chip(name, Msg::Aloud(aloud), bg, fg)
+        });
+        body = body
+            .push(choices("clock", "Reading speed", paces.into()))
+            .push(choices("chat", "Read aloud", lengths.into()));
         let chime = toggle("bell", "Soft alert sound", p.chime, Msg::Chime);
         body = body
             .push(

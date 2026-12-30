@@ -110,14 +110,28 @@ fn describe(title: &str) -> (String, String) {
     (name.to_owned(), detail.to_owned())
 }
 
+/// How something is read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reading {
+    /// An unknown voice means the Windows default.
+    pub voice: String,
+    /// Times the voice's own speed.
+    pub rate: f32,
+}
+
+/// Windows counts from -10 to 10, where ten is three times as fast.
+fn windows_rate(rate: f32) -> i32 {
+    (10.0 * rate.ln() / 3f32.ln()).round().clamp(-10.0, 10.0) as i32
+}
+
 enum Order {
-    Say(u64, String, String),
+    Say(u64, String, Reading),
     Stop,
     Warm,
     /// From the natural voice, for the request with this number.
     Audio(u64, Vec<i16>),
     /// It couldn't read this much, so a Windows voice does.
-    Failed(u64, String),
+    Failed(u64, String, f32),
     Quit,
 }
 
@@ -164,14 +178,15 @@ impl Speaker {
                         engine.send(job).is_ok()
                     };
                     match order {
-                        Order::Say(turn, text, voice) => {
+                        Order::Say(turn, text, reading) => {
                             player = None;
                             windows.stop();
-                            if natural(&voice).is_none() {
-                                windows.say(&text, &voice)
-                            } else if !ask(kokoro::Job::Say(turn, text.clone(), voice)) {
+                            let rate = reading.rate;
+                            if natural(&reading.voice).is_none() {
+                                windows.say(&text, &reading.voice, rate)
+                            } else if !ask(kokoro::Job::Say(turn, text.clone(), reading)) {
                                 engine = None;
-                                windows.say(&text, "")
+                                windows.say(&text, "", rate)
                             }
                         }
                         Order::Stop => {
@@ -189,8 +204,8 @@ impl Speaker {
                                 player.play(samples)
                             }
                         }
-                        Order::Failed(turn, text) if turn == now.load(Ordering::Acquire) => {
-                            windows.say(&text, "")
+                        Order::Failed(turn, text, rate) if turn == now.load(Ordering::Acquire) => {
+                            windows.say(&text, "", rate)
                         }
                         Order::Audio(..) | Order::Failed(..) => {}
                         Order::Quit => break,
@@ -203,9 +218,9 @@ impl Speaker {
     fn next(&self) -> u64 {
         self.turn.fetch_add(1, Ordering::AcqRel) + 1
     }
-    /// Replaces anything being said. An unknown voice means the Windows default.
-    pub fn say(&self, text: &str, voice: &str) {
-        let order = Order::Say(self.next(), text.into(), voice.into());
+    /// Replaces anything being said.
+    pub fn say(&self, text: &str, reading: Reading) {
+        let order = Order::Say(self.next(), text.into(), reading);
         let _ = self.orders.send(order);
     }
     pub fn stop(&self) {
@@ -245,13 +260,16 @@ impl WindowsVoice {
             voice.SetVoice(&token)
         }
     }
-    fn say(&self, text: &str, id: &str) {
+    fn say(&self, text: &str, id: &str, rate: f32) {
         let Some(voice) = &self.0 else { return };
         if Self::choose(voice, id).is_err() {
             let _ = Self::choose(voice, "");
         }
         // SAFETY: the voice copies the text before returning.
-        let _ = unsafe { voice.Speak(&HSTRING::from(text), Self::FLAGS, None) };
+        let _ = unsafe {
+            let _ = voice.SetRate(windows_rate(rate));
+            voice.Speak(&HSTRING::from(text), Self::FLAGS, None)
+        };
     }
     fn stop(&self) {
         if let Some(voice) = &self.0 {
@@ -273,6 +291,13 @@ mod tests {
             assert_eq!(got, ("Zira".into(), us.into()));
         }
         assert_eq!(describe("Custom"), ("Custom".into(), String::new()));
+    }
+
+    #[test]
+    fn windows_voices_read_at_the_chosen_speed() {
+        assert_eq!(windows_rate(1.0), 0);
+        assert_eq!(windows_rate(3.0), 10);
+        assert!(windows_rate(0.85) < 0 && windows_rate(1.4) > windows_rate(1.2));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::settings::{AgentIcon, Settings, Tuck};
+use crate::settings::{AgentIcon, Aloud, Pace, Settings, Tuck};
 use iced::{
     Task,
     widget::{operation, text_editor},
@@ -163,9 +163,13 @@ pub enum Msg {
     TalkCheck,
     TalkHeard(u64, perch::platform::mic::Update),
     TalkFade(u64),
+    /// Time to say so if Windows never confirmed a change.
+    TalkUnsure(u64),
     TalkDismiss,
     /// A voice to read with, by its id.
     Speaker(String),
+    Pace(Pace),
+    Aloud(Aloud),
     VoiceFiles(perch::platform::speech::download::Update),
     CancelVoices,
     AgentIcon(AgentIcon),
@@ -423,6 +427,7 @@ impl App {
         self.goto(Panel::Thread);
         self.invalidate_detail();
         self.current = id.clone();
+        self.talk.about(&id);
         self.switch_reply(Some(id.clone()));
         self.tab = Tab::Chat;
         self.initial_tab = true;

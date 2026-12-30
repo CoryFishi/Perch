@@ -20,28 +20,12 @@ pub(super) fn hint(
 fn permissions(selected: PermissionMode) -> El<'static> {
     use PermissionMode::*;
     let mut choices = Row::new().spacing(2).align_y(Center);
-    for (mode, title, width, description) in [
-        (
-            ApprovalRequired,
-            "Ask first",
-            78,
-            "Ask before protected actions.",
-        ),
-        (
-            AutoAcceptEdits,
-            "Accept edits",
-            98,
-            "Allow file edits automatically.",
-        ),
-        (
-            Auto,
-            "Auto",
-            64,
-            "Use the provider’s automatic approval policy.",
-        ),
+    for (mode, width, description) in [
+        (ApprovalRequired, 78, "Ask before protected actions."),
+        (AutoAcceptEdits, 98, "Allow file edits automatically."),
+        (Auto, 64, "Use the provider’s automatic approval policy."),
         (
             FullAccess,
-            "Full access",
             92,
             "Allow unrestricted actions where supported.",
         ),
@@ -58,7 +42,7 @@ fn permissions(selected: PermissionMode) -> El<'static> {
         if active {
             item = item.push(icon("check", 13, fg));
         }
-        let item = item.push(line(title, 12, fg).font(HEAVY));
+        let item = item.push(line(mode.name(), 12, fg).font(HEAVY));
         let button =
             btn(container(item).center_x(width), Some(Msg::Mode(mode)), bg).padding([7, 0]);
         choices = choices.push(hint(button, description, tooltip::Position::Top));
@@ -94,7 +78,7 @@ fn profile_badge(profile: &t3::Profile) -> El<'static> {
 }
 
 impl App {
-    fn model_name<'a>(&'a self, provider: &str, slug: &'a str) -> &'a str {
+    pub fn model_name<'a>(&'a self, provider: &str, slug: &'a str) -> &'a str {
         self.model_catalog()
             .model(provider, slug)
             .map_or(slug, |m| &m.name)

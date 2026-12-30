@@ -267,6 +267,7 @@ impl App {
                         } else if self.panel != Panel::Thread {
                             self.dispatch(Action::Hide)
                         }
+                        spoken = self.talk_sent(true);
                     }
                     Outcome::Sent(..) => {
                         self.clear_sent();
@@ -326,7 +327,7 @@ impl App {
         }
         Task::none()
     }
-    fn nav(&mut self, panel: Panel) -> Task<Msg> {
+    pub(super) fn nav(&mut self, panel: Panel) -> Task<Msg> {
         self.goto(panel);
         if panel == Panel::Threads {
             self.attention = false
@@ -361,6 +362,27 @@ impl App {
                 self.surface.invalidate();
                 Task::none()
             }
+        }
+    }
+    pub(super) fn select(&mut self, epoch: u64, id: String, value: String) {
+        if self.review_allowed()
+            && epoch == self.review.epoch
+            && let Some(question) = self
+                .request()
+                .and_then(|r| r.questions.iter().find(|q| q.id == id))
+        {
+            let multi = question.multi;
+            let picks = self.review.picks.entry(id.clone()).or_default();
+            if !multi {
+                picks.clear();
+                self.review.custom.remove(&id);
+            }
+            if picks.contains(&value) {
+                picks.retain(|v| v != &value)
+            } else {
+                picks.push(value)
+            }
+            self.error.clear()
         }
     }
     fn quit(&mut self) -> Task<Msg> {
@@ -399,7 +421,10 @@ impl App {
             Msg::TalkHeard(id, update) => task = self.talk_heard(id, update),
             Msg::TalkFade(shown) => self.talk_fade(shown),
             Msg::TalkDismiss => self.talk_dismiss(),
+            Msg::TalkUnsure(request) => task = self.talk_unsure(request),
             Msg::Speaker(id) => task = self.choose_speaker(id),
+            Msg::Pace(pace) => self.choose_pace(pace),
+            Msg::Aloud(aloud) => self.choose_aloud(aloud),
             Msg::VoiceFiles(update) => self.voice_files(update),
             Msg::CancelVoices => self.talk.download = None,
             Msg::TalkKey => {
@@ -787,27 +812,7 @@ impl App {
                     );
                 }
             }
-            Msg::Select(epoch, id, value) => {
-                if self.review_allowed()
-                    && epoch == self.review.epoch
-                    && let Some(question) = self
-                        .request()
-                        .and_then(|r| r.questions.iter().find(|q| q.id == id))
-                {
-                    let multi = question.multi;
-                    let picks = self.review.picks.entry(id.clone()).or_default();
-                    if !multi {
-                        picks.clear();
-                        self.review.custom.remove(&id);
-                    }
-                    if picks.contains(&value) {
-                        picks.retain(|v| v != &value)
-                    } else {
-                        picks.push(value)
-                    }
-                    self.error.clear()
-                }
-            }
+            Msg::Select(epoch, id, value) => self.select(epoch, id, value),
             Msg::Custom(epoch, id, body) => {
                 if self.review_allowed()
                     && epoch == self.review.epoch
@@ -862,6 +867,7 @@ impl App {
                     task = self.fade()
                 }
                 self.set_audio(s);
+                task = Task::batch([task, self.talk_confirmed()])
             }
             Msg::Sound(c) => {
                 if matches!(c, sound::Command::SelectOutput(_)) {
